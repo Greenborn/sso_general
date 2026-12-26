@@ -71,3 +71,5 @@ pids
 *.pid
 *.seed
 *.pid.lock
+# Configuración de despliegue con credenciales (no versionar)
+scripts/deploy.config.json

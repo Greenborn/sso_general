@@ -3,8 +3,13 @@
 # Despliegue del SSO por SSH.
 #
 # Uso:
-#   scripts/deploy_update.sh --host HOST --user USUARIO [--key CLAVE] [opciones]
+#   scripts/deploy_update.sh [--config ARCHIVO] [--host HOST --user USUARIO] [opciones]
 #
+#   Los parámetros de conexión pueden venir de scripts/deploy.config.json (gitignorado,
+#   permisos 600 o 400; plantilla en scripts/deploy.config.example.json). Las opciones
+#   de línea de comandos tienen prioridad sobre el archivo.
+#
+#   -c, --config ARCHIVO     Archivo JSON de configuración (default: scripts/deploy.config.json)
 #   -h, --host HOST          Servidor (IP o dominio)
 #   -u, --user USUARIO       Usuario SSH (obligatorio)
 #   -p, --port PUERTO        Puerto SSH (default: 22)
@@ -44,13 +49,16 @@ echo -e "${CYAN}=============================================${NC}"
 # ============================================
 # PARÁMETROS POR DEFECTO
 # ============================================
-SSH_PORT=22
-PM2_NAME="sso-google-auth"
+SSH_PORT=""
+PM2_NAME=""
 BRANCH=""
-DEPLOY_PATH="/var/www/sso_general"
+DEPLOY_PATH=""
 SSH_HOST=""
 SSH_USER=""
 SSH_KEY=""
+AUTH_MODE=""
+SSH_PASSWORD=""
+CONFIG_FILE=""
 DRY_RUN=0
 
 # ============================================
@@ -82,12 +90,51 @@ while [[ $# -gt 0 ]]; do
     -b|--branch) BRANCH="$value" ;;
     -d|--deploy-path) DEPLOY_PATH="$value" ;;
     -n|--pm2-name) PM2_NAME="$value" ;;
+    -c|--config) CONFIG_FILE="$value" ;;
     *) die "Parámetro desconocido: $opt" ;;
   esac
 
   [[ -n "$value" && $# -ge $consumed ]] || die "Falta el valor de $opt"
   shift "$consumed"
 done
+
+# ============================================
+# CONFIGURACIÓN DESDE JSON (gitignorado)
+# ============================================
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+[[ -n "$CONFIG_FILE" ]] || CONFIG_FILE="$SCRIPT_DIR/deploy.config.json"
+
+if [[ -f "$CONFIG_FILE" ]]; then
+  cfg_perms="$(stat -L -c '%a' -- "$CONFIG_FILE")"
+  [[ "$cfg_perms" == "600" || "$cfg_perms" == "400" ]] \
+    || warn "Permisos de $CONFIG_FILE son $cfg_perms; se recomienda 600 (pendiente de endurecer)."
+
+  # Lee una clave del JSON sin pasar el archivo por la línea de comandos
+  cfg_get() {
+    node -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+      const v = c[process.argv[2]];
+      if (v !== undefined && v !== null) process.stdout.write(String(v));' \
+      "$CONFIG_FILE" "$1" || die "No se pudo leer '$1' de $CONFIG_FILE (JSON no válido)."
+  }
+
+  # Las opciones de línea de comandos ya cargadas tienen prioridad
+  [[ -n "$SSH_HOST" ]] || SSH_HOST="$(cfg_get host)"
+  [[ -n "$SSH_USER" ]] || SSH_USER="$(cfg_get user)"
+  [[ -n "$SSH_PORT" ]] || SSH_PORT="$(cfg_get port)"
+  [[ -n "$SSH_KEY" ]] || SSH_KEY="$(cfg_get key)"
+  [[ -n "$AUTH_MODE" ]] || AUTH_MODE="$(cfg_get auth)"
+  [[ -n "$SSH_PASSWORD" ]] || SSH_PASSWORD="$(cfg_get password)"
+  [[ -n "$BRANCH" ]] || BRANCH="$(cfg_get branch)"
+  [[ -n "$DEPLOY_PATH" ]] || DEPLOY_PATH="$(cfg_get deployPath)"
+  [[ -n "$PM2_NAME" ]] || PM2_NAME="$(cfg_get pm2Name)"
+  echo -e "  Configuración cargada de $(basename "$CONFIG_FILE")"
+fi
+
+SSH_PORT="${SSH_PORT:-22}"
+PM2_NAME="${PM2_NAME:-sso-google-auth}"
+DEPLOY_PATH="${DEPLOY_PATH:-/var/www/sso_general}"
 
 # ============================================
 # VALIDACIÓN DE REQUISITOS LOCALES
@@ -98,12 +145,12 @@ for cmd in ssh git node stat; do
   command -v "$cmd" &>/dev/null || die "$cmd no está instalado."
 done
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+[[ -n "$SSH_USER" ]] || die "Falta --user (usuario SSH de despliegue) o 'user' en $(basename "$CONFIG_FILE")."
 
-[[ -n "$SSH_USER" ]] || die "Falta --user (usuario SSH de despliegue)."
-
-if [[ -n "$SSH_KEY" ]]; then
+if [[ "$AUTH_MODE" == "password" ]]; then
+  [[ -n "$SSH_PASSWORD" ]] || die "auth=password requiere 'password' en $(basename "$CONFIG_FILE")."
+  warn "autenticación por contraseña activa; pasar a clave SSH cuando sea posible."
+elif [[ -n "$SSH_KEY" ]]; then
   [[ -f "$SSH_KEY" ]] || die "El archivo de clave no existe: $SSH_KEY"
   key_perms="$(stat -L -c '%a' -- "$SSH_KEY")"
   [[ "$key_perms" == "600" || "$key_perms" == "400" ]] \
@@ -159,9 +206,18 @@ echo -e "${GREEN}  ✓ Parámetros configurados${NC}"
 # ============================================
 ssh_cmd=(ssh -p "$SSH_PORT"
   -o StrictHostKeyChecking=yes
-  -o PasswordAuthentication=no
-  -o KbdInteractiveAuthentication=no
   -o ConnectTimeout=15)
+if [[ "$AUTH_MODE" == "password" ]]; then
+  # La contraseña se entrega a ssh mediante SSH_ASKPASS: nunca va en la línea de
+  # comandos ni en disco. El script de askpass solo imprime la variable de entorno.
+  ASKPASS_FILE="$(mktemp)"
+  chmod 700 "$ASKPASS_FILE"
+  printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$DEPLOY_SSH_PASS"' > "$ASKPASS_FILE"
+  export DEPLOY_SSH_PASS="$SSH_PASSWORD" SSH_ASKPASS="$ASKPASS_FILE" SSH_ASKPASS_REQUIRE=force
+  ssh_cmd+=(-o PasswordAuthentication=yes -o KbdInteractiveAuthentication=no -o PubkeyAuthentication=no)
+else
+  ssh_cmd+=(-o PasswordAuthentication=no -o KbdInteractiveAuthentication=no)
+fi
 if [[ -n "$SSH_KEY" ]]; then
   ssh_cmd+=(-i "$SSH_KEY" -o IdentitiesOnly=yes)
 fi
@@ -436,7 +492,7 @@ fi
 echo -e "\n${YELLOW}[3/5] Conectando y comprobando el servidor...${NC}"
 
 SSH_LOG="$(mktemp)"
-trap 'rm -f -- "$SSH_LOG"' EXIT
+trap 'rm -f -- "$SSH_LOG" "${ASKPASS_FILE:-}"' EXIT
 if ! run_remote preflight 2> "$SSH_LOG"; then
   cat -- "$SSH_LOG" >&2
   if grep -qE 'Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED' "$SSH_LOG"; then

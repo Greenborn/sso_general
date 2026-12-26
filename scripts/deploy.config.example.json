@@ -1,0 +1,9 @@
+{
+  "host": "servidor.ejemplo.invalid",
+  "user": "deploy",
+  "port": 22,
+  "key": "",
+  "branch": "main",
+  "deployPath": "/var/www/sso_general",
+  "pm2Name": "sso-google-auth"
+}
