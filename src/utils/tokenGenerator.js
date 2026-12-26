@@ -51,6 +51,23 @@ function verifyToken(token) {
 }
 
 /**
+ * Verifica la firma de un token ignorando únicamente su expiración
+ * @param {string} token - Token a verificar
+ * @returns {Object} Payload decodificado
+ * @throws {Error} INVALID_TOKEN si la firma o el formato no son válidos
+ */
+function verifyTokenIgnoringExpiration(token) {
+  try {
+    return jwt.verify(token, config.jwt.secret, {
+      algorithms: [config.jwt.algorithm],
+      ignoreExpiration: true
+    });
+  } catch (error) {
+    throw new Error('INVALID_TOKEN');
+  }
+}
+
+/**
  * Decodifica un token sin verificar (útil para obtener info de tokens expirados)
  * @param {string} token - Token a decodificar
  * @returns {Object} Payload decodificado
@@ -94,6 +111,7 @@ module.exports = {
   generateTemporalToken,
   generateBearerToken,
   verifyToken,
+  verifyTokenIgnoringExpiration,
   decodeToken,
   getTimeUntilExpiration,
   isNearExpiration,

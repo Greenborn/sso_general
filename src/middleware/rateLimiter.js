@@ -1,9 +1,38 @@
 const rateLimit = require('express-rate-limit');
 const config = require('../config/config');
 
-const isLocalhost = (req) => {
-  const ip = req.ip || req.connection?.remoteAddress;
-  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+const isLoopbackIp = (ip) => ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+
+// Con 'trust proxy' = 'loopback', req.ip solo sale de X-Forwarded-For si la conexión es local
+const isLocalhost = (req) => isLoopbackIp(req.ip || req.socket?.remoteAddress);
+
+let missingForwardedForWarned = false;
+
+/**
+ * Avisa (una sola vez) si llega una petición que parece pasar por un proxy local sin
+ * X-Forwarded-For: en ese caso el tráfico externo se ve como 127.0.0.1 y queda exento
+ * de los límites. No bloquea la petición, para no compartir un único límite entre todos.
+ */
+const warnMissingForwardedFor = (req, res, next) => {
+  const { headers } = req;
+
+  if (!missingForwardedForWarned &&
+      isLoopbackIp(req.socket?.remoteAddress) &&
+      !headers['x-forwarded-for']) {
+    // Indicios de proxy: sus cabeceras, "Connection: upgrade" sin Upgrade o un Host no local
+    const looksProxied = Boolean(headers['x-real-ip'] || headers['x-forwarded-proto']) ||
+      (headers.connection?.toLowerCase() === 'upgrade' && !headers.upgrade) ||
+      !/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(headers.host || 'localhost');
+
+    if (looksProxied) {
+      missingForwardedForWarned = true;
+      console.warn('⚠️  Advertencia: petición vía proxy local sin X-Forwarded-For.');
+      console.warn('    Los clientes externos se ven como 127.0.0.1 y no se les aplica rate limiting.');
+      console.warn('    Agrega "proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;" en Nginx (ver INSTALL.md)');
+    }
+  }
+
+  next();
 };
 
 const skipRateLimit = (req) => {
@@ -62,5 +91,6 @@ const verifyLimiter = rateLimit({
 module.exports = {
   generalLimiter,
   authLimiter,
-  verifyLimiter
+  verifyLimiter,
+  warnMissingForwardedFor
 };

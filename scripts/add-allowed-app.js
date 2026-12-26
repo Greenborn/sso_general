@@ -29,6 +29,9 @@ async function addApp() {
   urls.forEach(url => console.log(`  - ${url}`));
   
   try {
+    // Rechazar comodines antes de consultar la base de datos
+    AllowedApp.assertValidUrls(urls);
+
     // Verificar si ya existe
     const existing = await AllowedApp.findByName(appName);
     if (existing) {

@@ -198,6 +198,14 @@ const FAILURE_MESSAGES = {
     title: 'Faltan datos de la sesión',
     message: 'No se encontraron los datos necesarios para completar el login. Vuelve a iniciar el proceso desde la aplicación.'
   },
+  INVALID_STATE: {
+    title: 'Solicitud de login no válida o vencida',
+    message: 'No se pudo verificar que esta respuesta corresponda a un login iniciado en este navegador. Vuelve a iniciar el proceso desde la aplicación.'
+  },
+  UNAUTHORIZED_REDIRECT_URL: {
+    title: 'URL de redirección no válida',
+    message: 'La URL de redirección no está autorizada para ninguna aplicación registrada en el SSO.'
+  },
   AUTH_ERROR: {
     title: 'Fallo en la autenticación',
     message: 'No fue posible completar la autenticación con Google.'

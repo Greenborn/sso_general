@@ -1,4 +1,24 @@
 #!/usr/bin/env bash
+#
+# Despliegue del SSO por SSH.
+#
+# Uso:
+#   scripts/deploy_update.sh --host HOST --user USUARIO [--key CLAVE] [opciones]
+#
+#   -h, --host HOST          Servidor (IP o dominio)
+#   -u, --user USUARIO       Usuario SSH (obligatorio)
+#   -p, --port PUERTO        Puerto SSH (default: 22)
+#   -k, --key ARCHIVO        Clave privada con permisos 600 o 400. Sin ella se usa el agente SSH
+#   -b, --branch RAMA        Rama a desplegar (se pregunta si falta)
+#   -d, --deploy-path RUTA   Ruta absoluta en el servidor (default: /var/www/sso_general)
+#   -n, --pm2-name NOMBRE    Proceso PM2 (default: sso-google-auth)
+#       --dry-run            Muestra las acciones sin conectar, commitear ni hacer push
+#
+# Preparación del servidor:
+#   - Huella del host registrada en ~/.ssh/known_hosts del equipo que despliega.
+#   - Clave pública instalada para un usuario con permisos sobre la ruta y el proceso PM2.
+#   - git, node, npm, pm2, curl, gzip y mariadb-dump (o mysqldump) en el PATH no interactivo.
+#   - Árbol de trabajo limpio en el servidor.
 set -euo pipefail
 
 # Colores
@@ -7,6 +27,15 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 CYAN='\033[0;36m'
 NC='\033[0m'
+
+die() {
+  echo -e "${RED}Error:${NC} $*" >&2
+  exit 1
+}
+
+warn() {
+  echo -e "${YELLOW}Advertencia:${NC} $*" >&2
+}
 
 echo -e "${CYAN}=============================================${NC}"
 echo -e "${CYAN}  SSO Deployment Update Script${NC}"
@@ -20,35 +49,44 @@ PM2_NAME="sso-google-auth"
 BRANCH=""
 DEPLOY_PATH="/var/www/sso_general"
 SSH_HOST=""
-SSH_USER="root"
-SSH_PASSWORD=""
+SSH_USER=""
 SSH_KEY=""
-AUTH_MODE="" # password o key
+DRY_RUN=0
 
 # ============================================
 # PARSEO DE ARGUMENTOS
 # ============================================
 while [[ $# -gt 0 ]]; do
-  case "$1" in
-    -h=*|--host=*) SSH_HOST="${1#*=}" ;;
-    -u=*|--user=*) SSH_USER="${1#*=}" ;;
-    -p=*|--port=*) SSH_PORT="${1#*=}" ;;
-    -P=*|--password=*) SSH_PASSWORD="${1#*=}" ; AUTH_MODE="password" ;;
-    -k=*|--key=*) SSH_KEY="${1#*=}" ; AUTH_MODE="key" ;;
-    -b=*|--branch=*) BRANCH="${1#*=}" ;;
-    -d=*|--deploy-path=*) DEPLOY_PATH="${1#*=}" ;;
-    -n=*|--pm2-name=*) PM2_NAME="${1#*=}" ;;
-    -h|--host) SSH_HOST="$2"; shift ;;
-    -u|--user) SSH_USER="$2"; shift ;;
-    -p|--port) SSH_PORT="$2"; shift ;;
-    -P|--password) SSH_PASSWORD="$2"; AUTH_MODE="password"; shift ;;
-    -k|--key) SSH_KEY="$2"; AUTH_MODE="key"; shift ;;
-    -b|--branch) BRANCH="$2"; shift ;;
-    -d|--deploy-path) DEPLOY_PATH="$2"; shift ;;
-    -n|--pm2-name) PM2_NAME="$2"; shift ;;
-    *) echo -e "${RED}Error: Parámetro desconocido: $1${NC}"; exit 1 ;;
+  opt="$1"
+  case "$opt" in
+    # Se rechaza sin mostrar el valor recibido
+    -P|-P=*|--password|--password=*)
+      die "La autenticación por contraseña se eliminó. Usa --key ARCHIVO o un agente SSH." ;;
+    --dry-run) DRY_RUN=1; shift; continue ;;
   esac
-  shift
+
+  if [[ "$opt" == *=* ]]; then
+    value="${opt#*=}"
+    opt="${opt%%=*}"
+    consumed=1
+  else
+    value="${2-}"
+    consumed=2
+  fi
+
+  case "$opt" in
+    -h|--host) SSH_HOST="$value" ;;
+    -u|--user) SSH_USER="$value" ;;
+    -p|--port) SSH_PORT="$value" ;;
+    -k|--key) SSH_KEY="$value" ;;
+    -b|--branch) BRANCH="$value" ;;
+    -d|--deploy-path) DEPLOY_PATH="$value" ;;
+    -n|--pm2-name) PM2_NAME="$value" ;;
+    *) die "Parámetro desconocido: $opt" ;;
+  esac
+
+  [[ -n "$value" && $# -ge $consumed ]] || die "Falta el valor de $opt"
+  shift "$consumed"
 done
 
 # ============================================
@@ -56,33 +94,28 @@ done
 # ============================================
 echo -e "\n${YELLOW}[1/5] Validando requisitos locales...${NC}"
 
-if ! command -v ssh &>/dev/null; then
-  echo -e "${RED}Error: SSH no está instalado.${NC}"
-  exit 1
-fi
+for cmd in ssh git node stat; do
+  command -v "$cmd" &>/dev/null || die "$cmd no está instalado."
+done
 
-if [[ "$AUTH_MODE" == "password" ]]; then
-  if ! command -v sshpass &>/dev/null; then
-    echo -e "${RED}Error: sshpass no está instalado. Instalar con: apt install sshpass${NC}"
-    exit 1
-  fi
-fi
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-if [[ "$AUTH_MODE" == "key" ]]; then
-  if [[ ! -f "$SSH_KEY" ]]; then
-    echo -e "${RED}Error: El archivo .pem no existe: $SSH_KEY${NC}"
-    exit 1
-  fi
-  local perms=$(stat -c "%a" "$SSH_KEY")
-  if [[ "$perms" != "600" && "$perms" != "400" ]]; then
-    echo -e "${YELLOW}Advertencia: Permisos de $SSH_KEY son $perms. Se recomienda: chmod 600 $SSH_KEY${NC}"
-  fi
+[[ -n "$SSH_USER" ]] || die "Falta --user (usuario SSH de despliegue)."
+
+if [[ -n "$SSH_KEY" ]]; then
+  [[ -f "$SSH_KEY" ]] || die "El archivo de clave no existe: $SSH_KEY"
+  key_perms="$(stat -L -c '%a' -- "$SSH_KEY")"
+  [[ "$key_perms" == "600" || "$key_perms" == "400" ]] \
+    || die "Permisos de $SSH_KEY son $key_perms; deben ser 600 o 400."
+else
+  [[ -n "${SSH_AUTH_SOCK:-}" ]] || die "Indica --key ARCHIVO o carga la clave en un agente SSH."
 fi
 
 echo -e "${GREEN}  ✓ Requisitos OK${NC}"
 
 # ============================================
-# PREGUNTAR DATOS FALTANTES
+# PARÁMETROS DE CONEXIÓN
 # ============================================
 echo -e "\n${YELLOW}[2/5] Configurando parámetros de conexión...${NC}"
 
@@ -90,143 +123,70 @@ if [[ -z "$SSH_HOST" ]]; then
   read -r -p "  Host del servidor (IP o dominio): " SSH_HOST
 fi
 
-if [[ -z "$AUTH_MODE" ]]; then
-  echo "  Método de autenticación:"
-  echo "    1) Contraseña"
-  echo "    2) Archivo .pem"
-  read -r -p "  Selecciona (1/2): """ auth_choice
-  if [[ "$auth_choice" == "1" ]]; then
-    AUTH_MODE="password"
-    read -r -s -p "  Contraseña SSH: " SSH_PASSWORD
-    echo ""
-  else
-    AUTH_MODE="key"
-    read -r -p "  Ruta al archivo .pem: " SSH_KEY
-    if [[ ! -f "$SSH_KEY" ]]; then
-      echo -e "${RED}Error: El archivo no existe.${NC}"
-      exit 1
-    fi
-  fi
-fi
-
 if [[ -z "$BRANCH" ]]; then
   read -r -p "  Rama de git a desplegar (default: main): " input_branch
   BRANCH="${input_branch:-main}"
 fi
 
-if [[ -z "$PM2_NAME" ]]; then
-  read -r -p "  Nombre del proceso PM2 (default: sso-google-auth): " input_pm2
-  PM2_NAME="${input_pm2:-sso-google-auth}"
-fi
+# Validación estricta: estos valores llegan a ssh y al script remoto
+validate() {
+  local LC_ALL=C
+  [[ "$2" =~ $3 ]] || die "Valor no válido para $1: $(printf '%q' "$2")"
+}
 
+validate "Host" "$SSH_HOST" '^([A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|[0-9A-Fa-f]*:[0-9A-Fa-f:]+)$'
+validate "Usuario" "$SSH_USER" '^[a-z_][a-z0-9_.-]{0,31}$'
+validate "Puerto" "$SSH_PORT" '^[1-9][0-9]{0,4}$'
+((SSH_PORT <= 65535)) || die "Puerto no válido: $SSH_PORT"
+validate "Rama" "$BRANCH" '^[A-Za-z0-9][A-Za-z0-9._/-]*$'
+git check-ref-format --branch "$BRANCH" &>/dev/null || die "Rama no válida: $BRANCH"
+validate "Ruta de despliegue" "$DEPLOY_PATH" '^(/[A-Za-z0-9._-]+)+/?$'
+[[ "/$DEPLOY_PATH/" != */../* ]] || die "La ruta de despliegue no puede contener '..'"
+validate "Nombre PM2" "$PM2_NAME" '^[A-Za-z0-9][A-Za-z0-9._-]*$'
+[[ "$PM2_NAME" != "all" ]] || die "El nombre PM2 'all' reiniciaría todos los procesos."
+
+[[ "$SSH_USER" != "root" ]] || warn "se recomienda un usuario de despliegue sin privilegios, no root."
+
+echo -e "  Servidor:     ${CYAN}$SSH_HOST:$SSH_PORT${NC}"
 echo -e "  Usuario SSH:  ${CYAN}$SSH_USER${NC}"
+echo -e "  Rama:         ${CYAN}$BRANCH${NC}"
 echo -e "  Ruta:         ${CYAN}$DEPLOY_PATH${NC}"
 echo -e "  PM2 proceso:  ${CYAN}$PM2_NAME${NC}"
-
 echo -e "${GREEN}  ✓ Parámetros configurados${NC}"
 
 # ============================================
-# INCREMENTAR VERSIÓN (PATCH) EN package.json
+# COMANDO SSH
 # ============================================
-# BUMP_BEGIN
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-PKG_FILE="$PROJECT_DIR/package.json"
-
-echo -e "\n${YELLOW}  → Incrementando versión patch en package.json...${NC}"
-
-if [[ ! -f "$PKG_FILE" ]]; then
-  echo -e "${RED}Error: No existe package.json en: $PKG_FILE${NC}"
-  exit 1
+ssh_cmd=(ssh -p "$SSH_PORT"
+  -o StrictHostKeyChecking=yes
+  -o PasswordAuthentication=no
+  -o KbdInteractiveAuthentication=no
+  -o ConnectTimeout=15)
+if [[ -n "$SSH_KEY" ]]; then
+  ssh_cmd+=(-i "$SSH_KEY" -o IdentitiesOnly=yes)
 fi
+ssh_cmd+=(-- "$SSH_USER@$SSH_HOST")
 
-if ! BUMP_RESULT=$(node -e '
-const fs = require("fs");
-const file = process.argv[1];
-const pkg = JSON.parse(fs.readFileSync(file, "utf8"));
-const actual = pkg.version || "";
-const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(actual);
-if (!m) {
-  console.error(`Error: la versión "${actual}" en package.json no tiene formato x.y.z`);
-  process.exit(1);
+host_key_help() {
+  local known="$SSH_HOST"
+  [[ "$SSH_PORT" == "22" ]] || known="[$SSH_HOST]:$SSH_PORT"
+  cat >&2 << EOF
+  La identidad del servidor no está registrada en ~/.ssh/known_hosts o ha cambiado.
+  1. Obtén la huella por otra vía (consola del proveedor), ejecutando en el servidor:
+       ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+  2. Desde este equipo, descarga la clave a un archivo y compara la huella:
+       tmp=\$(mktemp); ssh-keyscan -p $SSH_PORT -t ed25519 $SSH_HOST > "\$tmp"; ssh-keygen -lf "\$tmp"
+  3. Solo si coincide: cat "\$tmp" >> ~/.ssh/known_hosts
+  Si el host ya estaba registrado y la huella cambió sin motivo conocido, no continúes.
+  (Entrada anterior: ssh-keygen -F '$known')
+EOF
 }
-const anterior = actual;
-const nueva = `${m[1]}.${m[2]}.${Number(m[3]) + 1}`;
-pkg.version = nueva;
-fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");
-console.log(`${anterior} ${nueva}`);
-' "$PKG_FILE"); then
-  echo -e "${RED}  No se pudo incrementar la versión de package.json.${NC}"
-  exit 1
-fi
-
-VERSION_ANTERIOR="${BUMP_RESULT% *}"
-VERSION_NUEVA="${BUMP_RESULT#* }"
-echo -e "  Versión anterior: ${CYAN}$VERSION_ANTERIOR${NC}"
-echo -e "  Versión nueva:    ${CYAN}$VERSION_NUEVA${NC}"
-
-# Commit + push del bump para que el git pull del servidor reciba la misma versión.
-# Se hace sobre la rama que se va a desplegar; si algo falla, se corta antes de tocar el servidor.
-CURRENT_BRANCH="$(git -C "$PROJECT_DIR" branch --show-current)"
-if [[ "$CURRENT_BRANCH" != "$BRANCH" ]]; then
-  echo -e "${RED}Error: el repo local está en la rama '$CURRENT_BRANCH' y se desplegará '$BRANCH'.${NC}"
-  echo -e "${RED}  Cambia de rama o revierte package.json antes de reintentar.${NC}"
-  exit 1
-fi
-
-if ! git -C "$PROJECT_DIR" add package.json; then
-  echo -e "${RED}  No se pudo agregar package.json al índice de git.${NC}"
-  exit 1
-fi
-
-if ! git -C "$PROJECT_DIR" commit -m 'chore: bump versión (+0.0.1)'; then
-  echo -e "${RED}  No se pudo commitear el bump de versión.${NC}"
-  exit 1
-fi
-echo -e "${GREEN}  ✓ Bump commiteado${NC}"
-
-if ! git -C "$PROJECT_DIR" push origin "$BRANCH"; then
-  echo -e "${RED}  No se pudo pushear el bump a origin/$BRANCH. El servidor no recibirá la nueva versión.${NC}"
-  exit 1
-fi
-echo -e "${GREEN}  ✓ Bump pusheado a origin/$BRANCH (versión $VERSION_NUEVA)${NC}"
-# BUMP_END
 
 # ============================================
-# CONSTRUIR COMANDO SSH
+# SCRIPT REMOTO
 # ============================================
-SSH_OPTS="-p $SSH_PORT -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
-SSH_DEST="$SSH_USER@$SSH_HOST"
-
-PASSFILE=""
-if [[ "$AUTH_MODE" == "password" ]]; then
-  PASSFILE=$(mktemp)
-  echo "$SSH_PASSWORD" > "$PASSFILE"
-  SSH_CMD="sshpass -f '$PASSFILE' ssh $SSH_OPTS $SSH_DEST"
-else
-  SSH_CMD="ssh -i $SSH_KEY $SSH_OPTS $SSH_DEST"
-fi
-
-cleanup() {
-  if [[ -n "$PASSFILE" && -f "$PASSFILE" ]]; then
-    rm -f "$PASSFILE"
-  fi
-}
-trap cleanup EXIT
-
-# ============================================
-# CONECTAR Y EJECUTAR COMANDOS REMOTOS
-# ============================================
-echo -e "\n${YELLOW}[3/5] Conectando al servidor...${NC}"
-
-if ! eval "$SSH_CMD" "echo CONECTADO" | grep -q CONECTADO; then
-  echo -e "${RED}Error: No se pudo conectar al servidor.${NC}"
-  exit 1
-fi
-echo -e "${GREEN}  ✓ Conexión establecida${NC}"
-
-echo -e "\n${YELLOW}[4/5] Ejecutando actualización en el servidor...${NC}"
-
+# Recibe: modo (preflight|deploy), ruta, rama y nombre PM2 como argumentos.
+# Todo va dentro de main() para que ningún comando consuma el resto por stdin.
 REMOTE_SCRIPT=$(cat << 'REMOTEEOF'
 set -euo pipefail
 
@@ -235,39 +195,280 @@ GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 NC='\033[0m'
 
-echo -e "${YELLOW}  → Cambiando al directorio del proyecto...${NC}"
-cd "DEPLOY_PATH_PLACEHOLDER"
+step() { echo -e "${YELLOW}  → $*${NC}"; }
+fail() { echo -e "${RED}  Error remoto: $*${NC}" >&2; exit 1; }
 
-echo -e "${YELLOW}  → Guardando cambios locales (git stash)...${NC}"
-git stash --include-untracked || echo -e "${YELLOW}  (sin cambios locales para stash)${NC}"
+PREV_COMMIT=""
+BACKUP_FILE=""
+TMP_CNF=""
+TMP_DUMP=""
 
-echo -e "${YELLOW}  → Cambiando a rama BRANCH_PLACEHOLDER...${NC}"
-git checkout "BRANCH_PLACEHOLDER"
+on_exit() {
+  local status=$?
+  rm -f -- "$TMP_CNF" "$TMP_DUMP"
+  if [[ $status -ne 0 && -n "$PREV_COMMIT" ]]; then
+    echo -e "${RED}  El despliegue falló. Para volver al commit anterior:${NC}" >&2
+    echo "    cd $DIR && git checkout --detach $PREV_COMMIT && npm ci --omit=dev --ignore-scripts && pm2 restart $APP" >&2
+    if [[ -n "$BACKUP_FILE" ]]; then
+      echo "  Copia de la BD previa a las migraciones: $BACKUP_FILE" >&2
+      echo "  Las migraciones ya aplicadas no se revierten solas." >&2
+    fi
+  fi
+}
 
-echo -e "${YELLOW}  → Actualizando código (git pull)...${NC}"
-git pull origin "BRANCH_PLACEHOLDER"
+# Lee la configuración del proyecto sin mostrar secretos
+read_config() {
+  node -e '
+require("dotenv").config();
+const fs = require("fs");
+const [what, file] = process.argv.slice(1);
+const env = process.env;
+if (what === "port") {
+  process.stdout.write(String(env.PORT || 3000));
+} else if (what === "dbname") {
+  process.stdout.write(env.DB_NAME || "sso_general");
+} else {
+  const q = (v) => {
+    if (/[\r\n]/.test(v)) process.exit(1);
+    return "\"" + v.replace(/\\/g, "\\\\").replace(/"/g, "\\\"") + "\"";
+  };
+  fs.writeFileSync(file, [
+    "[client]",
+    "host=" + q(env.DB_HOST || "localhost"),
+    "port=" + q(String(env.DB_PORT || 3306)),
+    "user=" + q(env.DB_USER || "root"),
+    "password=" + q(env.DB_PASSWORD || ""),
+    ""
+  ].join("\n"), { mode: 0o600 });
+}
+' "$@"
+}
 
-echo -e "${YELLOW}  → Instalando dependencias...${NC}"
-npm install
+backup_db() {
+  local dump_bin db_name backup_dir
+  dump_bin="$(command -v mariadb-dump || command -v mysqldump)"
+  backup_dir="$HOME/sso_backups"
+  mkdir -p -m 700 -- "$backup_dir"
+  chmod 700 -- "$backup_dir"
+  TMP_CNF="$(mktemp)"
+  read_config cnf "$TMP_CNF" || fail "no se pudo preparar el acceso a la BD."
+  db_name="$(read_config dbname)"
+  TMP_DUMP="$(mktemp "$backup_dir/.parcial.XXXXXX")"
+  # La contraseña va en el archivo temporal (600), nunca en la línea de comandos
+  "$dump_bin" --defaults-extra-file="$TMP_CNF" --single-transaction --no-tablespaces -- "$db_name" \
+    | gzip > "$TMP_DUMP" || fail "falló la copia de la BD; no se migra."
+  BACKUP_FILE="$backup_dir/sso-$(date +%Y%m%d-%H%M%S).sql.gz"
+  mv -- "$TMP_DUMP" "$BACKUP_FILE"
+  chmod 600 -- "$BACKUP_FILE"
+  rm -f -- "$TMP_CNF"
+}
 
-echo -e "${YELLOW}  → Ejecutando migraciones de base de datos...${NC}"
-npm run migrate:latest
+preflight() {
+  local cmd changes
+  for cmd in git node npm pm2 curl gzip; do
+    command -v "$cmd" > /dev/null || fail "$cmd no está en el PATH de la sesión SSH no interactiva."
+  done
+  command -v mariadb-dump > /dev/null || command -v mysqldump > /dev/null \
+    || fail "falta mariadb-dump o mysqldump."
+  cd -- "$DIR" || fail "no se puede acceder a $DIR"
+  git rev-parse --is-inside-work-tree > /dev/null || fail "$DIR no es un repositorio git."
+  changes="$(git status --porcelain)" || fail "git status falló."
+  if [[ -n "$changes" ]]; then
+    printf '%s\n' "$changes" >&2
+    fail "hay cambios sin commitear en el servidor; revísalos antes de desplegar."
+  fi
+  [[ -w . ]] || fail "sin permiso de escritura en $DIR"
+  [[ -r .env ]] || fail "no se puede leer $DIR/.env"
+  pm2 describe "$APP" > /dev/null 2>&1 || fail "no existe el proceso PM2 '$APP' para este usuario."
+}
 
-echo -e "${YELLOW}  → Reiniciando proceso PM2...${NC}"
-pm2 restart "PM2_NAME_PLACEHOLDER"
+health_check() {
+  local port attempt
+  port="$(read_config port)"
+  [[ "$port" =~ ^[0-9]+$ ]] || fail "PORT no es numérico."
+  for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 2
+    if curl -fsS --max-time 5 -o /dev/null "http://127.0.0.1:$port/health"; then
+      return 0
+    fi
+    echo "  /health sin respuesta (intento $attempt de 10)"
+  done
+  fail "el servicio no responde en http://127.0.0.1:$port/health"
+}
 
-echo -e "${YELLOW}  → Estado de PM2:${NC}"
-pm2 list
+main() {
+  local mode="$1"
+  DIR="$2"
+  local branch="$3"
+  APP="$4"
+  trap on_exit EXIT
 
-echo -e "${GREEN}  ✓ Actualización completada${NC}"
+  step "Comprobando el estado del servidor..."
+  preflight
+  if [[ "$mode" == "preflight" ]]; then
+    return 0
+  fi
+
+  PREV_COMMIT="$(git rev-parse HEAD)"
+
+  step "Actualizando código (rama $branch)..."
+  git fetch origin "$branch"
+  git checkout "$branch"
+  git pull --ff-only origin "$branch"
+
+  step "Instalando dependencias..."
+  [[ -f package-lock.json ]] || fail "falta package-lock.json."
+  npm ci --omit=dev --ignore-scripts
+
+  if [[ -f scripts/check-secrets.js ]]; then
+    step "Comprobando secretos..."
+    node scripts/check-secrets.js || fail "check-secrets detectó problemas; no se migra ni se reinicia."
+  fi
+
+  step "Copiando la base de datos..."
+  backup_db
+  echo "  Copia: $BACKUP_FILE"
+
+  step "Ejecutando migraciones de base de datos..."
+  npm run migrate:latest
+
+  step "Reiniciando proceso PM2..."
+  pm2 restart "$APP"
+
+  step "Comprobando /health..."
+  health_check
+
+  pm2 list
+  echo -e "${GREEN}  ✓ Actualización completada (anterior: $PREV_COMMIT)${NC}"
+}
+
+main "$@" < /dev/null
 REMOTEEOF
 )
 
-REMOTE_SCRIPT="${REMOTE_SCRIPT//DEPLOY_PATH_PLACEHOLDER/$DEPLOY_PATH}"
-REMOTE_SCRIPT="${REMOTE_SCRIPT//BRANCH_PLACEHOLDER/$BRANCH}"
-REMOTE_SCRIPT="${REMOTE_SCRIPT//PM2_NAME_PLACEHOLDER/$PM2_NAME}"
+# Ejecuta el script remoto en el modo indicado
+run_remote() {
+  local remote_cmd
+  remote_cmd="bash -s -- $(printf '%q ' "$1" "$DEPLOY_PATH" "$BRANCH" "$PM2_NAME")"
+  "${ssh_cmd[@]}" "$remote_cmd" <<< "$REMOTE_SCRIPT"
+}
 
-eval "$SSH_CMD" "bash -s" <<< "$REMOTE_SCRIPT"
+# ============================================
+# COMPROBACIONES DEL REPOSITORIO LOCAL
+# ============================================
+# En --dry-run los problemas se informan sin detener la simulación
+local_problem() {
+  if ((DRY_RUN)); then
+    warn "un despliegue real se detendría: $*"
+  else
+    die "$*"
+  fi
+}
+
+CURRENT_BRANCH="$(git -C "$PROJECT_DIR" branch --show-current)"
+[[ "$CURRENT_BRANCH" == "$BRANCH" ]] \
+  || local_problem "el repo local está en la rama '$CURRENT_BRANCH' y se desplegará '$BRANCH'."
+git -C "$PROJECT_DIR" diff --cached --quiet \
+  || local_problem "el índice de git no está vacío; commitea o retira lo preparado."
+for file in package.json package-lock.json; do
+  if ! git -C "$PROJECT_DIR" ls-files --error-unmatch -- "$file" &>/dev/null; then
+    local_problem "$file no está versionado (ver SEC-03)."
+  elif ! git -C "$PROJECT_DIR" diff --quiet HEAD -- "$file"; then
+    local_problem "$file tiene cambios sin commitear."
+  fi
+done
+
+# Calcula la versión nueva; solo escribe los archivos si el segundo argumento es "write"
+bump_version() {
+  node -e '
+const fs = require("fs");
+const path = require("path");
+const [dir, mode] = process.argv.slice(1);
+const read = (f) => JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+const save = (f, data) => fs.writeFileSync(path.join(dir, f), JSON.stringify(data, null, 2) + "\n");
+const pkg = read("package.json");
+const actual = pkg.version || "";
+const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(actual);
+if (!m) {
+  console.error("Error: la versión en package.json no tiene formato x.y.z");
+  process.exit(1);
+}
+const nueva = `${m[1]}.${m[2]}.${Number(m[3]) + 1}`;
+if (mode === "write") {
+  const lock = read("package-lock.json");
+  pkg.version = nueva;
+  lock.version = nueva;
+  if (lock.packages && lock.packages[""]) lock.packages[""].version = nueva;
+  save("package.json", pkg);
+  save("package-lock.json", lock);
+}
+console.log(`${actual} ${nueva}`);
+' "$PROJECT_DIR" "$1"
+}
+
+# ============================================
+# SIMULACIÓN
+# ============================================
+if ((DRY_RUN)); then
+  BUMP_RESULT="$(bump_version read)" || die "No se pudo leer la versión."
+  echo -e "\n${CYAN}--dry-run: no se conecta, no se modifica nada, no hay commit ni push.${NC}"
+  echo "  Acciones de un despliegue real:"
+  echo "    1. Conectar y comprobar el servidor (árbol limpio, herramientas, proceso PM2):"
+  printf '         %s\n' "$(printf '%q ' "${ssh_cmd[@]}")"
+  echo "    2. Versión ${BUMP_RESULT% *} -> ${BUMP_RESULT#* } en package.json y package-lock.json"
+  echo "    3. git commit solo de esos dos archivos y git push origin $BRANCH"
+  echo "    4. En $DEPLOY_PATH:"
+  echo "         git fetch, git checkout $BRANCH, git pull --ff-only"
+  echo "         npm ci --omit=dev --ignore-scripts"
+  echo "         node scripts/check-secrets.js (si existe)"
+  echo "         copia de la BD en ~/sso_backups (600)"
+  echo "         npm run migrate:latest"
+  echo "         pm2 restart $PM2_NAME"
+  echo "         GET http://127.0.0.1:<PORT>/health con reintentos"
+  echo "  Si el host no está en known_hosts, el despliegue se detiene."
+  exit 0
+fi
+
+# ============================================
+# CONECTAR Y COMPROBAR EL SERVIDOR
+# ============================================
+# Antes del cambio de versión, para no publicar un bump que no se pueda desplegar
+echo -e "\n${YELLOW}[3/5] Conectando y comprobando el servidor...${NC}"
+
+SSH_LOG="$(mktemp)"
+trap 'rm -f -- "$SSH_LOG"' EXIT
+if ! run_remote preflight 2> "$SSH_LOG"; then
+  cat -- "$SSH_LOG" >&2
+  if grep -qE 'Host key verification failed|REMOTE HOST IDENTIFICATION HAS CHANGED' "$SSH_LOG"; then
+    host_key_help
+  fi
+  die "No se pudo conectar o el servidor no está listo. No se modificó nada."
+fi
+cat -- "$SSH_LOG" >&2
+echo -e "${GREEN}  ✓ Servidor listo${NC}"
+
+# ============================================
+# INCREMENTAR VERSIÓN (PATCH)
+# ============================================
+echo -e "\n${YELLOW}[4/5] Incrementando la versión patch...${NC}"
+
+BUMP_RESULT="$(bump_version write)" || die "No se pudo incrementar la versión."
+VERSION_NUEVA="${BUMP_RESULT#* }"
+echo -e "  Versión anterior: ${CYAN}${BUMP_RESULT% *}${NC}"
+echo -e "  Versión nueva:    ${CYAN}$VERSION_NUEVA${NC}"
+
+git -C "$PROJECT_DIR" commit -m 'chore: bump versión (+0.0.1)' -- package.json package-lock.json \
+  || die "No se pudo commitear el cambio de versión; revisa package.json y package-lock.json."
+git -C "$PROJECT_DIR" push origin "$BRANCH" \
+  || die "No se pudo pushear a origin/$BRANCH. El commit de versión quedó solo en local."
+echo -e "${GREEN}  ✓ Versión $VERSION_NUEVA publicada en origin/$BRANCH${NC}"
+
+# ============================================
+# DESPLEGAR
+# ============================================
+echo -e "\n${YELLOW}[5/5] Ejecutando actualización en el servidor...${NC}"
+
+run_remote deploy || die "El despliegue falló; revisa la salida anterior."
 
 echo -e "\n${GREEN}=============================================${NC}"
 echo -e "${GREEN}  DESPLIEGUE ACTUALIZADO EXITOSAMENTE${NC}"
@@ -276,13 +477,8 @@ echo ""
 echo -e "  Servidor:    ${CYAN}$SSH_HOST${NC}"
 echo -e "  Ruta:        ${CYAN}$DEPLOY_PATH${NC}"
 echo -e "  Rama:        ${CYAN}$BRANCH${NC}"
+echo -e "  Versión:     ${CYAN}$VERSION_NUEVA${NC}"
 echo -e "  PM2 proceso: ${CYAN}$PM2_NAME${NC}"
 echo ""
-echo -e "  Comandos útiles:"
-echo -e "    Ver logs:          ${CYAN}pm2 logs $PM2_NAME --lines 50${NC}"
-echo -e "    Monitorear:        ${CYAN}pm2 monit${NC}"
-echo -e "    Reiniciar:         ${CYAN}pm2 restart $PM2_NAME${NC}"
-echo -e "    Estado procesos:   ${CYAN}pm2 list${NC}"
+echo -e "  Ver logs en el servidor: ${CYAN}pm2 logs $PM2_NAME --lines 50${NC}"
 echo ""
-
-cleanup

@@ -1,3 +1,4 @@
+const { isIP } = require('net');
 const validator = require('validator');
 const AllowedApp = require('../models/AllowedApp');
 const { renderErrorPage } = require('../utils/errorPage');
@@ -107,11 +108,9 @@ const validateOAuthParams = async (req, res, next) => {
  * Middleware para extraer información de IP y User-Agent
  */
 const extractRequestInfo = (req, res, next) => {
-  req.clientIp = req.headers['x-forwarded-for']?.split(',')[0].trim() || 
-                 req.headers['x-real-ip'] || 
-                 req.connection.remoteAddress || 
-                 req.socket.remoteAddress || 
-                 'unknown';
+  // req.ip respeta 'trust proxy': no leer X-Forwarded-For / X-Real-IP a mano (falsificables).
+  // Si no es una IP válida (cabecera basura sin proxy que la corrija) se usa la del socket.
+  req.clientIp = (isIP(req.ip || '') ? req.ip : req.socket.remoteAddress) || 'unknown';
   
   req.userAgent = req.headers['user-agent'] || 'unknown';
   

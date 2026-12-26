@@ -72,19 +72,31 @@ function isStrategyRegistered(appId) {
   return registeredStrategies.has(getStrategyName(appId));
 }
 
-// Serialización del usuario para la sesión
-passport.serializeUser((user, done) => {
-  done(null, user);
-});
+/**
+ * Campos del usuario que se guardan en la sesión (los que usa /auth/status).
+ * Nunca incluir tokens ni el perfil de Google: la sesión se persiste en claro
+ */
+const toSessionUser = ({ id, email, provider, appId }) => ({ id, email, provider, appId });
 
-// Deserialización del usuario desde la sesión
-passport.deserializeUser((user, done) => {
-  done(null, user);
-});
+// Serialización del usuario para la sesión
+const serializeUser = (user, done) => {
+  done(null, toSessionUser(user));
+};
+
+// Deserialización del usuario desde la sesión.
+// Se filtra de nuevo para no exponer los tokens guardados en sesiones antiguas
+const deserializeUser = (user, done) => {
+  done(null, toSessionUser(user));
+};
+
+passport.serializeUser(serializeUser);
+passport.deserializeUser(deserializeUser);
 
 module.exports = {
   passport,
   registerGoogleStrategy,
   getStrategyName,
-  isStrategyRegistered
+  isStrategyRegistered,
+  serializeUser,
+  deserializeUser
 };

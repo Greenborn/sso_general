@@ -12,15 +12,8 @@ class AllowedApp {
       
       for (const app of apps) {
         const urls = JSON.parse(app.allowed_redirect_urls);
-        if (urls.includes(url)) {
+        if (this.matchesUrl(url, urls)) {
           return true;
-        }
-        
-        // Verificar también con wildcards
-        for (const allowedUrl of urls) {
-          if (this.matchesPattern(url, allowedUrl)) {
-            return true;
-          }
         }
       }
       
@@ -42,15 +35,8 @@ class AllowedApp {
       
       for (const app of apps) {
         const urls = JSON.parse(app.allowed_redirect_urls);
-        if (urls.includes(url)) {
+        if (this.matchesUrl(url, urls)) {
           return app.app_id;
-        }
-        
-        // Verificar también con wildcards
-        for (const allowedUrl of urls) {
-          if (this.matchesPattern(url, allowedUrl)) {
-            return app.app_id;
-          }
         }
       }
       
@@ -62,16 +48,28 @@ class AllowedApp {
   }
 
   /**
-   * Verifica si una URL coincide con un patrón (soporta wildcards básicos)
+   * Verifica si una URL está en la lista: solo coincidencia exacta.
+   * Los comodines están prohibidos: una URL o entrada con "*" nunca coincide
    */
-  static matchesPattern(url, pattern) {
-    // Convertir patrón con * a regex
-    const regexPattern = pattern
-      .replace(/\./g, '\\.')
-      .replace(/\*/g, '.*');
-    
-    const regex = new RegExp(`^${regexPattern}$`);
-    return regex.test(url);
+  static matchesUrl(url, allowedUrls) {
+    return typeof url === 'string' &&
+      !url.includes('*') &&
+      Array.isArray(allowedUrls) &&
+      allowedUrls.includes(url);
+  }
+
+  /**
+   * Lanza un error si la lista de URLs no es válida o contiene comodines
+   */
+  static assertValidUrls(urls) {
+    if (!Array.isArray(urls) || !urls.every(url => typeof url === 'string')) {
+      throw new Error('Las URLs permitidas deben ser una lista de cadenas');
+    }
+
+    const conComodin = urls.filter(url => url.includes('*'));
+    if (conComodin.length > 0) {
+      throw new Error(`No se permiten comodines (*) en las URLs de redirección: ${conComodin.join(', ')}`);
+    }
   }
 
   /**
@@ -107,6 +105,8 @@ class AllowedApp {
    * Crea una nueva app permitida
    */
   static async create(appData) {
+    this.assertValidUrls(appData.urls);
+
     const data = {
       app_name: appData.name,
       allowed_redirect_urls: JSON.stringify(appData.urls),
@@ -151,6 +151,8 @@ class AllowedApp {
    * Actualiza las URLs permitidas de una app
    */
   static async updateUrls(id, urls) {
+    this.assertValidUrls(urls);
+
     await db('allowed_apps')
       .where({ id })
       .update({

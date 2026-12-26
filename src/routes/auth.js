@@ -1,3 +1,4 @@
+const crypto = require('crypto');
 const express = require('express');
 const config = require('../config/config');
 const { isAuthenticated, verifyBearerToken, optionalBearerToken } = require('../middleware/auth');
@@ -6,10 +7,30 @@ const { authLimiter, verifyLimiter } = require('../middleware/rateLimiter');
 const AuthService = require('../services/authService');
 const AuditLog = require('../models/AuditLog');
 const AllowedApp = require('../models/AllowedApp');
+const User = require('../models/User');
 const { renderErrorPage, FAILURE_MESSAGES, DEFAULT_FAILURE } = require('../utils/errorPage');
+const { buildRedirectUrl } = require('../utils/redirectUrl');
 const { passport, registerGoogleStrategy, getStrategyName } = require('../config/passportDynamic');
 
 const router = express.Router();
+
+// Las respuestas de /auth/* llevan tokens o datos del usuario: nunca se cachean
+router.use((req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  next();
+});
+
+/**
+ * Compara el state recibido con el guardado en sesión en tiempo constante
+ */
+const isValidState = (received, expected) => {
+  if (typeof received !== 'string' || typeof expected !== 'string') {
+    return false;
+  }
+  const a = Buffer.from(received);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+};
 
 /**
  * GET /auth/google
@@ -41,17 +62,17 @@ router.get('/google',
       // Registrar la estrategia de Google para esta app
       const strategyName = registerGoogleStrategy(appId, credentials);
 
-      // Guardar el strategyName en la sesión para usarlo en el callback
-      req.session.oauth_strategy_name = strategyName;
-      req.session.oauth_app_id = appId;
-
-      // Codificar los datos en el state parameter para preservarlos durante OAuth
-      const state = Buffer.from(JSON.stringify({
-        url_redireccion_app: req.session.oauth_redirect_url,
-        unique_id: req.session.oauth_unique_id,
-        app_id: appId,
-        strategy_name: strategyName
-      })).toString('base64');
+      // El state es solo un nonce aleatorio de un solo uso.
+      // Los datos del flujo quedan en la sesión del servidor y nunca viajan por el cliente.
+      const state = crypto.randomBytes(32).toString('base64url');
+      req.session.oauth_flow = {
+        state,
+        redirectUrl: req.session.oauth_redirect_url,
+        uniqueId: req.session.oauth_unique_id,
+        appId
+      };
+      delete req.session.oauth_redirect_url;
+      delete req.session.oauth_unique_id;
 
       passport.authenticate(strategyName, {
         scope: ['profile', 'email'],
@@ -75,28 +96,44 @@ router.get('/google/callback',
   extractRequestInfo,
   async (req, res, next) => {
     try {
-      // Recuperar datos del state parameter
-      let strategyName, appId;
-      
-      if (req.query.state) {
-        try {
-          const stateData = JSON.parse(Buffer.from(req.query.state, 'base64').toString());
-          strategyName = stateData.strategy_name;
-          appId = stateData.app_id;
-        } catch (e) {
-          console.error('Error decodificando state parameter:', e);
-        }
+      const flow = req.session.oauth_flow;
+
+      // Verificar que el state corresponda al flujo iniciado en esta sesión
+      if (!flow || !isValidState(req.query.state, flow.state)) {
+        console.error('State de OAuth ausente o inválido en el callback');
+        return res.redirect(`${config.redirect.failure}?error=INVALID_STATE`);
       }
 
-      // Fallback a la sesión si no hay datos en state
-      if (!strategyName) {
-        strategyName = req.session.oauth_strategy_name || 'google';
-      }
-      if (!appId) {
-        appId = req.session.oauth_app_id;
+      // Consumir el state (un solo uso) y persistirlo antes de continuar
+      delete req.session.oauth_flow;
+      await new Promise((resolve, reject) => {
+        req.session.save(err => (err ? reject(err) : resolve()));
+      });
+
+      // Revalidar la URL contra la lista blanca (pudo cambiar desde el inicio del flujo)
+      const allowedAppId = await AllowedApp.getAppIdByUrl(flow.redirectUrl);
+      if (!allowedAppId || allowedAppId !== flow.appId) {
+        console.error('URL de redirección no autorizada en el callback:', flow.redirectUrl);
+        return res.redirect(`${config.redirect.failure}?error=UNAUTHORIZED_REDIRECT_URL`);
       }
 
-      console.log(`Usando estrategia: ${strategyName} para app_id: ${appId}`);
+      // La estrategia se deriva siempre en el servidor a partir del app_id y se registra
+      // de nuevo si hace falta (reinicio del proceso entre /google y el callback)
+      const credentials = config.getOAuthCredentials(allowedAppId, 'google');
+      if (!credentials || !credentials.client_id || !credentials.client_secret) {
+        console.error(`No hay credenciales OAuth configuradas para app_id: ${allowedAppId}`);
+        return res.redirect(`${config.redirect.failure}?error=OAUTH_CREDENTIALS_NOT_FOUND`);
+      }
+      const strategyName = registerGoogleStrategy(allowedAppId, credentials);
+
+      // Guardar en req: passport regenera la sesión al hacer login
+      req.oauthFlow = flow;
+
+      // Descartar cualquier usuario de un login anterior: solo vale el que entregue Google ahora
+      delete req.user;
+      delete req.session.passport;
+
+      console.log(`Usando estrategia: ${strategyName} para app_id: ${allowedAppId}`);
 
       // Autenticar con la estrategia correcta
       passport.authenticate(strategyName, { 
@@ -109,32 +146,13 @@ router.get('/google/callback',
     }
   },
   async (req, res) => {
+    // Datos del flujo leídos de la sesión en el middleware anterior
+    const { redirectUrl, uniqueId, appId } = req.oauthFlow;
+
     try {
-      console.log('Query params en callback:', req.query);
-
-      // Recuperar datos del state parameter que Google devuelve
-      let redirectUrl, uniqueId;
-      
-      if (req.query.state) {
-        try {
-          const stateData = JSON.parse(Buffer.from(req.query.state, 'base64').toString());
-          redirectUrl = stateData.url_redireccion_app;
-          uniqueId = stateData.unique_id;
-          console.log('Datos recuperados del state parameter:', { redirectUrl, uniqueId });
-        } catch (e) {
-          console.error('Error decodificando state parameter:', e);
-        }
-      }
-
-      // Si no hay datos en state, intentar desde la sesión (fallback)
-      if (!redirectUrl || !uniqueId) {
-        redirectUrl = req.session.oauth_redirect_url;
-        uniqueId = req.session.oauth_unique_id;
-        console.log('Datos recuperados de la sesión (fallback):', { redirectUrl, uniqueId });
-      }
-
-      if (!redirectUrl || !uniqueId) {
-        return res.redirect(`${config.redirect.failure}?error=MISSING_PARAMS`);
+      // El usuario debe provenir de la estrategia de Google de esta misma app
+      if (!req.user || req.user.provider !== 'google' || req.user.appId !== appId) {
+        throw new Error('INVALID_AUTH_USER');
       }
 
       // Procesar callback y generar token temporal
@@ -143,7 +161,8 @@ router.get('/google/callback',
         req.user.accessToken,
         req.user.refreshToken,
         uniqueId,
-        redirectUrl
+        redirectUrl,
+        appId
       );
 
       // Log de auditoría
@@ -159,10 +178,12 @@ router.get('/google/callback',
         }
       );
 
-      // Guardar el token temporal en la sesión para usarlo en /auth/success
-      req.session.temporal_token = result.temporalToken;
-      req.session.oauth_redirect_url = redirectUrl;
-      req.session.oauth_unique_id = uniqueId;
+      // Guardar el token temporal y su destino juntos para usarlos en /auth/success
+      req.session.oauth_result = {
+        temporalToken: result.temporalToken,
+        redirectUrl,
+        uniqueId
+      };
 
       // Redirigir a SUCCESS_REDIRECT_URL (endpoint del servicio SSO)
       res.redirect(config.redirect.success);
@@ -304,6 +325,8 @@ router.get('/verify',
         message = 'Sesión de Google expirada, se requiere re-autenticación';
       } else if (error.message === 'SESSION_NOT_FOUND') {
         message = 'Sesión no encontrada';
+      } else if (error.message === 'SESSION_EXPIRED') {
+        message = 'La sesión ha expirado, debe autenticarse nuevamente';
       } else if (error.message === 'USER_NOT_FOUND') {
         message = 'Usuario no encontrado';
       } else if (error.message === 'UNIQUE_ID_MISMATCH') {
@@ -439,9 +462,14 @@ router.post('/extend',
             error: 'INVALID_EXPIRES_AT'
           });
         }
+        if (parsed.getTime() <= Date.now()) {
+          return res.status(400).json({
+            success: false,
+            message: 'expires_at debe ser una fecha futura',
+            error: 'INVALID_EXPIRES_AT'
+          });
+        }
         newExpiresAt = parsed;
-      } else {
-        newExpiresAt = new Date(Date.now() + config.tokens.bearerExpiry * 1000);
       }
 
       const result = await AuthService.extendSession(
@@ -470,6 +498,8 @@ router.post('/extend',
 
       if (error.message === 'SESSION_NOT_FOUND') {
         message = 'Sesión no encontrada';
+      } else if (error.message === 'SESSION_EXPIRED') {
+        message = 'La sesión ha expirado, debe autenticarse nuevamente';
       } else if (error.message === 'USER_NOT_FOUND') {
         message = 'Usuario no encontrado o inactivo';
       } else if (error.message === 'UNIQUE_ID_MISMATCH') {
@@ -509,8 +539,8 @@ router.post('/logout',
         });
       }
 
-      // Verificar que el unique_id coincida con la sesión activa
-      if (!req.user || req.user.last_unique_id !== uniqueId) {
+      // Verificar que el unique_id coincida con el de la sesión de este token
+      if (req.authSession.unique_id !== uniqueId) {
         return res.status(401).json({
           success: false,
           message: 'unique_id no coincide con la sesión',
@@ -559,7 +589,7 @@ router.get('/sessions',
   verifyBearerToken,
   async (req, res) => {
     try {
-      const sessions = await AuthService.getActiveSessions(req.user.id);
+      const sessions = await AuthService.getActiveSessions(req.user.id, req.authSession);
 
       res.json({
         success: true,
@@ -593,34 +623,50 @@ router.get('/sessions',
  */
 router.get('/status',
   optionalBearerToken,
-  (req, res) => {
-    if (req.user) {
-      res.json({
-        success: true,
-        authenticated: true,
-        user: {
-          id: req.user.id,
-          email: req.user.email,
-          name: req.user.name,
-          photo: req.user.photo_url
+  async (req, res) => {
+    try {
+      // Passport también llena req.user: solo authSession indica un bearer válido
+      if (req.authSession) {
+        const user = await AuthService.buildUserData(req.user, null, req.authSession.app_id);
+        delete user.profile_img_base64;
+
+        res.json({
+          success: true,
+          authenticated: true,
+          user
+        });
+      } else if (req.isAuthenticated()) {
+        // Sesión de Passport (después de Google OAuth, antes de login).
+        // req.user.id es el id de Google: el id del SSO se busca por email
+        const dbUser = await User.findByEmail(req.user.email);
+        let user = null;
+        if (dbUser) {
+          const data = await AuthService.buildUserData(dbUser, null, req.user.appId);
+          user = data.email
+            ? { email: data.email, name: data.name }
+            : data;
         }
-      });
-    } else if (req.isAuthenticated()) {
-      // Sesión de Passport (después de Google OAuth, antes de login)
-      res.json({
-        success: true,
-        authenticated: true,
-        temporary: true,
-        user: {
-          email: req.user.email,
-          name: req.user.name
-        }
-      });
-    } else {
-      res.json({
-        success: true,
-        authenticated: false,
-        user: null
+
+        res.json({
+          success: true,
+          authenticated: true,
+          temporary: true,
+          user
+        });
+      } else {
+        res.json({
+          success: true,
+          authenticated: false,
+          user: null
+        });
+      }
+    } catch (error) {
+      console.error('Error en /auth/status:', error);
+
+      res.status(500).json({
+        success: false,
+        message: 'Error al verificar el estado de autenticación',
+        error: 'STATUS_ERROR'
       });
     }
   }
@@ -634,9 +680,7 @@ router.get('/status',
 router.get('/success', async (req, res) => {
   try {
     // Obtener datos de la sesión
-    const redirectUrl = req.session.oauth_redirect_url;
-    const uniqueId = req.session.oauth_unique_id;
-    const temporalToken = req.session.temporal_token;
+    const { redirectUrl, uniqueId, temporalToken } = req.session.oauth_result || {};
 
     // Validar que existan los datos necesarios
     if (!redirectUrl || !uniqueId || !temporalToken) {
@@ -648,13 +692,13 @@ router.get('/success', async (req, res) => {
     }
 
     // Limpiar datos de la sesión
-    delete req.session.oauth_redirect_url;
-    delete req.session.oauth_unique_id;
-    delete req.session.temporal_token;
+    delete req.session.oauth_result;
 
-    // Construir URL de redirección con token
-    const separator = redirectUrl.includes('?') ? '&' : '?';
-    const finalUrl = `${redirectUrl}${separator}token=${temporalToken}&unique_id=${uniqueId}`;
+    // Construir URL de redirección con token (parámetros codificados)
+    const finalUrl = buildRedirectUrl(redirectUrl, {
+      token: temporalToken,
+      unique_id: uniqueId
+    });
 
     // Redirigir a la app cliente
     res.redirect(finalUrl);

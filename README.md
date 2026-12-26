@@ -107,6 +107,8 @@ VALUES (
 );
 ```
 
+Cada URL de redirección debe coincidir exactamente (incluido el fragmento `#`) con la registrada. Los comodines (`*`) están prohibidos.
+
 8. **Iniciar servidor:**
 ```bash
 # Desarrollo

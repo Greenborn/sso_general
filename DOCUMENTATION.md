@@ -117,6 +117,7 @@ INSERT INTO allowed_apps (app_name, app_id, allowed_redirect_urls, is_active) VA
 **Importante:** 
 - Cada app debe tener un `app_id` único que se usa para cargar las credenciales OAuth desde `oauth_credentials.json`
 - Las URLs pueden incluir fragmentos (`#`) y rutas completas
+- La URL de redirección debe coincidir exactamente (incluido el fragmento `#`) con una registrada. Los comodines (`*`) están prohibidos
 - El sistema decodifica automáticamente URLs codificadas y valida que comiencen con `http://` o `https://`
 
 **Configurar Credenciales OAuth:**
@@ -258,7 +259,7 @@ Inicia el proceso de autenticación con Google.
 
 **Validaciones:**
 - `url_redireccion_app` debe comenzar con `http://` o `https://`
-- `url_redireccion_app` debe estar en la lista blanca de URLs permitidas
+- `url_redireccion_app` debe estar en la lista blanca de URLs permitidas (coincidencia exacta; los comodines `*` están prohibidos)
 - `unique_id` debe ser una cadena de 1-255 caracteres
 - Acepta URLs con fragmentos (ej: `http://localhost:3001/#/login-redirect`)
 
@@ -324,6 +325,24 @@ Autentica con token temporal y genera bearer token.
   }
 }
 ```
+
+---
+
+### Duración de las sesiones
+
+- Cada extensión (`/auth/verify`, `/auth/renew`, `/auth/extend`) fija como máximo `ahora + BEARER_TOKEN_EXPIRY`.
+- Ninguna sesión supera `SESSION_MAX_LIFETIME` segundos (30 días por defecto) contados desde su creación (`created_at`, que se conserva al renovar). Pasado ese plazo los tres endpoints responden `401 SESSION_EXPIRED` y la app debe iniciar el login nuevamente.
+- Una sesión vencida no puede renovarse ni extenderse.
+- `/auth/renew` y `/auth/extend` verifican la firma del JWT (solo se ignora su expiración) y que la sesión pertenezca al usuario del token.
+
+---
+
+### Privacidad por aplicación
+
+- Cada sesión guarda el `app_id` de la app que inició el login. Si `allowed_apps.privacy` es `null`, vacío o `all_info`, las respuestas incluyen todos los datos del usuario.
+- En cualquier otro caso (`id_only`, valor desconocido, app inexistente o inactiva, o sesión sin `app_id`) `user` contiene solo `{ "id": ... }`. Aplica a `/auth/login`, `/auth/verify`, `/auth/renew`, `/auth/extend` y `/auth/status`.
+- En esos casos `/auth/sessions` solo lista las sesiones de la misma app (solo la actual si no tiene `app_id`), sin `ip_address` ni `user_agent`.
+- Los JWT temporal y bearer no incluyen el email.
 
 ---
 
@@ -438,12 +457,12 @@ Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
 | error | Significado |
 |-------|-------------|
 | `SESSION_NOT_FOUND` | Sesión no encontrada o ya fue renovada |
-| `SESSION_EXPIRED` | Sesión en BD vencida, debe re-autenticar |
+| `SESSION_EXPIRED` | Sesión vencida o con la duración máxima superada, debe re-autenticar |
 | `UNIQUE_ID_MISMATCH` | unique_id no coincide |
 | `GOOGLE_SESSION_EXPIRED` | Sesión de Google terminada |
 | `INVALID_TOKEN` | Token inválido o manipulado |
 
-> **Nota:** Este endpoint no usa el middleware `verifyBearerToken` porque el token puede tener el JWT expirado. Decodifica el token sin verificar expiración y valida contra la base de datos.
+> **Nota:** Este endpoint no usa el middleware `verifyBearerToken` porque el token puede tener el JWT expirado. Verifica la firma ignorando solo la expiración y valida contra la base de datos.
 
 ---
 
@@ -467,7 +486,7 @@ Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
 | Campo | Tipo | Obligatorio | Descripción |
 |-------|------|-------------|-------------|
 | `unique_id` | string | sí | ID único de trazabilidad (1-255 caracteres) |
-| `expires_at` | string (ISO 8601) | no | Nueva fecha de expiración. Si no se envía, se usa `BEARER_TOKEN_EXPIRY` (24h por defecto) desde el momento actual |
+| `expires_at` | string (ISO 8601) | no | Nueva fecha de expiración, debe ser futura. Se recorta a `ahora + BEARER_TOKEN_EXPIRY` (24h por defecto) y a la duración máxima de la sesión; la respuesta indica la fecha aplicada. Si no se envía, se usa ese máximo |
 
 **Response (éxito):**
 ```json
@@ -502,13 +521,14 @@ Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...
 | error | Significado |
 |-------|-------------|
 | `SESSION_NOT_FOUND` | Sesión no encontrada |
+| `SESSION_EXPIRED` | Sesión vencida o con la duración máxima superada, debe re-autenticar |
 | `UNIQUE_ID_MISMATCH` | unique_id no coincide |
 | `GOOGLE_SESSION_EXPIRED` | Sesión de Google terminada |
 | `USER_NOT_FOUND` | Usuario no encontrado o inactivo |
 | `INVALID_TOKEN` | Token inválido o manipulado |
-| `INVALID_EXPIRES_AT` | expires_at no es una fecha ISO válida |
+| `INVALID_EXPIRES_AT` | expires_at no es una fecha ISO válida o no es futura (HTTP 400) |
 
-> **Nota:** Este endpoint no usa el middleware `verifyBearerToken` porque el token puede tener el JWT expirado. Decodifica el token sin verificar expiración y valida contra la base de datos.
+> **Nota:** Este endpoint no usa el middleware `verifyBearerToken` porque el token puede tener el JWT expirado. Verifica la firma ignorando solo la expiración y valida contra la base de datos.
 
 ---
 

@@ -9,6 +9,8 @@ class Session {
       user_id: sessionData.userId,
       bearer_token_hash: sessionData.bearerTokenHash,
       unique_id: sessionData.uniqueId,
+      // App que originó el login (define la privacidad); null = solo id
+      app_id: sessionData.appId || null,
       expires_at: sessionData.expiresAt,
       ip_address: sessionData.ipAddress,
       user_agent: sessionData.userAgent,

@@ -20,12 +20,20 @@ process.on('uncaughtException', (err) => {
 });
 
 // Importar middlewares
-const { generalLimiter } = require('./middleware/rateLimiter');
+const { generalLimiter, warnMissingForwardedFor } = require('./middleware/rateLimiter');
 
 // Importar rutas
 const authRoutes = require('./routes/auth');
 
 const app = express();
+
+// Confiar en las cabeceras X-Forwarded-* solo si la conexión viene de loopback (Nginx local).
+// Así req.ip es la IP real del cliente y un cliente externo no puede falsificarla,
+// siempre que Nginx envíe X-Forwarded-For (ver INSTALL.md).
+app.set('trust proxy', 'loopback');
+
+// Avisar si el proxy no está enviando X-Forwarded-For
+app.use(warnMissingForwardedFor);
 
 // Middlewares de seguridad
 app.use(helmet());

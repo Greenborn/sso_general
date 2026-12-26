@@ -54,7 +54,7 @@
 - Agregado método `getAppIdByUrl(url)`:
   - Busca qué app permite una URL
   - Retorna el `app_id` correspondiente
-  - Soporta wildcards
+  - Solo coincidencia exacta de URL (los comodines `*` están prohibidos)
 
 #### `/.env`
 - Agregada variable `OAUTH_CREDENTIALS_PATH=./oauth_credentials.json`

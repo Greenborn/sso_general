@@ -82,27 +82,21 @@ El método `buildUserData()` es responsable de construir los datos del usuario:
 
 ```javascript
 static async buildUserData(user, profileImgBase64, appId) {
-  // Si no hay appId, devolver todos los datos
-  if (!appId) {
-    return { id: user.id, email: user.email, ... };
-  }
-
-  // Obtener la app permitida
-  const app = await AllowedApp.findById(appId);
-
-  // Si privacy = "id_only", solo devolver el id
-  if (app && app.privacy === 'id_only') {
+  // Falla cerrado: sin appId, app inexistente o inactiva, o privacidad
+  // distinta de null / '' / 'all_info' => solo el id
+  if (!(await this.canSeeUserData(appId))) {
     return { id: user.id };
   }
 
-  // Por defecto, devolver todos los datos
   return { id: user.id, email: user.email, ... };
 }
 ```
 
+El `appId` se toma de `sessions.app_id` (migración `20261130000008`), que proviene del flujo OAuth del servidor.
+
 ### En las Rutas (routes/auth.js)
 
-Los endpoints `/auth/login` y `/auth/verify` utilizan automáticamente esta función para aplicar las restricciones de privacidad.
+Los endpoints `/auth/login`, `/auth/verify`, `/auth/renew`, `/auth/extend` y `/auth/status` aplican esta función. `/auth/sessions` oculta IP, user agent y sesiones de otras apps cuando la app es restringida.
 
 ## Base de Datos
 

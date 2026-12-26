@@ -1,6 +1,15 @@
-const { verifyToken } = require('../utils/tokenGenerator');
+const { verifyToken, hashToken } = require('../utils/tokenGenerator');
 const Session = require('../models/Session');
 const User = require('../models/User');
+const AuditLog = require('../models/AuditLog');
+
+/**
+ * Busca la sesión activa (no revocada ni vencida) del token que pertenezca al usuario
+ */
+const findActiveSession = async (token, userId) => {
+  const session = await Session.findByTokenHash(hashToken(token));
+  return session && session.user_id === userId ? session : null;
+};
 
 /**
  * Middleware para verificar que el usuario esté autenticado con Passport
@@ -25,8 +34,7 @@ const isNotAuthenticated = (req, res, next) => {
   }
   res.status(400).json({
     success: false,
-    message: 'Usuario ya autenticado',
-    user: req.user
+    message: 'Usuario ya autenticado'
   });
 };
 
@@ -68,10 +76,27 @@ const verifyBearerToken = async (req, res, next) => {
       });
     }
 
+    // La firma no basta: exigir una sesión activa en BD
+    const session = await findActiveSession(token, user.id);
+    if (!session) {
+      // extractRequestInfo se ejecuta antes en las rutas que usan este middleware
+      await AuditLog.logAuthError(null, req.clientIp, req.userAgent, {
+        error: 'SESSION_NOT_FOUND',
+        token: 'bearer'
+      });
+      return res.status(401).json({
+        success: false,
+        message: 'Sesión no encontrada',
+        error: 'SESSION_NOT_FOUND',
+        require_reauth: false
+      });
+    }
+
     // Agregar información al request
     req.user = user;
     req.token = token;
     req.decodedToken = decoded;
+    req.authSession = session; // req.session está reservado por express-session
 
     next();
   } catch (error) {
@@ -107,10 +132,15 @@ const optionalBearerToken = async (req, res, next) => {
 
     if (decoded.type === 'bearer') {
       const user = await User.findById(decoded.userId);
-      if (user && user.is_active) {
+      // Solo autenticar si el token tiene una sesión activa en BD
+      const session = user && user.is_active
+        ? await findActiveSession(token, user.id)
+        : null;
+      if (session) {
         req.user = user;
         req.token = token;
         req.decodedToken = decoded;
+        req.authSession = session;
       }
     }
 

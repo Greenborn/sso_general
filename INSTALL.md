@@ -130,6 +130,8 @@ INSERT INTO allowed_apps (app_name, allowed_redirect_urls, is_active) VALUES
 
 El sistema decodifica automáticamente URLs codificadas y valida que comiencen con `http://` o `https://`.
 
+La URL de redirección debe coincidir exactamente (incluido el fragmento `#`) con una registrada. Los comodines (`*`) están prohibidos.
+
 ### 9️⃣ Iniciar Servidor
 
 **Desarrollo:**
@@ -196,10 +198,11 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/auth.greenborn.com.ar/privkey.pem;
 
     location / {
-        proxy_pass http://localhost:3000;
+        proxy_pass http://127.0.0.1:3000;  # usar el PORT configurado en .env
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection 'upgrade';
+        # Obligatorias: sin ellas la app ve a todos los clientes como 127.0.0.1
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -208,6 +211,15 @@ server {
     }
 }
 ```
+
+#### IP real del cliente y rate limiting
+
+La app usa `trust proxy = loopback`: solo acepta las cabeceras `X-Forwarded-*` de conexiones locales (Nginx en la misma máquina).
+
+- `X-Forwarded-For` debe enviarse con `$proxy_add_x_forwarded_for`, que agrega la IP real al final y anula cualquier valor falsificado por el cliente.
+- Si Nginx no la envía, el servicio sigue funcionando, pero los clientes externos quedan exentos del rate limiting y pueden falsificar su IP en la auditoría. La app lo avisa una vez en el log: `petición vía proxy local sin X-Forwarded-For`.
+- Solo quedan exentas las peticiones internas (hechas directamente a `127.0.0.1` / `::1`). Un backend que llame por el dominio público tiene los límites de su IP pública (ej. `/auth/verify`: 60 por minuto).
+- Si se agrega otro proxy o CDN delante de Nginx, hay que revisar esta configuración.
 
 ### Configurar SSL con Let's Encrypt
 
