@@ -253,6 +253,7 @@ NC='\033[0m'
 
 step() { echo -e "${YELLOW}  → $*${NC}"; }
 fail() { echo -e "${RED}  Error remoto: $*${NC}" >&2; exit 1; }
+warn() { echo -e "${YELLOW}  Advertencia remota: $*${NC}" >&2; }
 
 PREV_COMMIT=""
 BACKUP_FILE=""
