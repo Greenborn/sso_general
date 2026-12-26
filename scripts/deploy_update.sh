@@ -330,10 +330,11 @@ preflight() {
   git rev-parse --is-inside-work-tree > /dev/null || fail "$DIR no es un repositorio git."
   changes="$(git status --porcelain)" || fail "git status falló."
   if [[ -n "$changes" ]]; then
+    warn "estos cambios del servidor se sobrescribirán con el despliegue:"
     printf '%s\n' "$changes" >&2
-    fail "hay cambios sin commitear en el servidor; revísalos antes de desplegar."
   fi
   [[ -w . ]] || fail "sin permiso de escritura en $DIR"
+  [[ -w "$(dirname -- "$DIR")" ]] || fail "sin permiso de escritura en $(dirname -- "$DIR") (ahí va la copia de .env)"
   [[ -r .env ]] || fail "no se puede leer $DIR/.env"
   pm2 describe "$APP" > /dev/null 2>&1 || fail "no existe el proceso PM2 '$APP' para este usuario."
 }
@@ -367,10 +368,18 @@ main() {
 
   PREV_COMMIT="$(git rev-parse HEAD)"
 
-  step "Actualizando código (rama $branch)..."
+  step "Copiando .env al directorio superior..."
+  ENV_BAK="$(dirname -- "$DIR")/.env.bak.$(date +%Y%m%d-%H%M%S)"
+  cp -p -- .env "$ENV_BAK"
+  chmod 600 -- "$ENV_BAK"
+  echo "  Copia: $ENV_BAK"
+
+  step "Sobrescribiendo el código con origin/$branch (rama $branch)..."
   git fetch origin "$branch"
-  git checkout "$branch"
-  git pull --ff-only origin "$branch"
+  git checkout -f "$branch"
+  git reset --hard "origin/$branch"
+  # Sin -x: no borra archivos ignorados (.env, node_modules, oauth_credentials.json)
+  git clean -fd
 
   step "Instalando dependencias..."
   [[ -f package-lock.json ]] || fail "falta package-lock.json."
@@ -474,7 +483,8 @@ if ((DRY_RUN)); then
   echo "    2. Versión ${BUMP_RESULT% *} -> ${BUMP_RESULT#* } en package.json y package-lock.json"
   echo "    3. git commit solo de esos dos archivos y git push origin $BRANCH"
   echo "    4. En $DEPLOY_PATH:"
-  echo "         git fetch, git checkout $BRANCH, git pull --ff-only"
+  echo "         copia de .env en $(dirname -- "$DEPLOY_PATH")/.env.bak.<fecha>"
+  echo "         git fetch, git checkout -f $BRANCH, git reset --hard origin/$BRANCH, git clean -fd"
   echo "         npm ci --omit=dev --ignore-scripts"
   echo "         node scripts/check-secrets.js (si existe)"
   echo "         copia de la BD en ~/sso_backups (600)"
