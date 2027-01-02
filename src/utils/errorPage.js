@@ -194,10 +194,6 @@ const FAILURE_MESSAGES = {
     title: 'Error en la respuesta de Google',
     message: 'Google devolvió un error al completar la autenticación. Vuelve a intentarlo.'
   },
-  MISSING_PARAMS: {
-    title: 'Faltan datos de la sesión',
-    message: 'No se encontraron los datos necesarios para completar el login. Vuelve a iniciar el proceso desde la aplicación.'
-  },
   INVALID_STATE: {
     title: 'Solicitud de login no válida o vencida',
     message: 'No se pudo verificar que esta respuesta corresponda a un login iniciado en este navegador. Vuelve a iniciar el proceso desde la aplicación.'

@@ -169,6 +169,24 @@ function getOAuthCredentials(idApp, provider) {
   return null;
 }
 
+/**
+ * Lee un entero positivo del entorno. Termina el proceso si el valor es inválido.
+ * @param {string} name - Nombre de la variable (el error no muestra su valor)
+ * @param {number} defaultValue - Valor usado si la variable falta o está vacía
+ * @returns {number}
+ */
+function positiveInt(name, defaultValue) {
+  const raw = (process.env[name] || '').trim();
+  if (!raw) return defaultValue;
+
+  const value = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value === 0) {
+    console.error(`❌ ${name} no válido: debe ser un entero positivo`);
+    process.exit(1);
+  }
+  return value;
+}
+
 // Configuración principal
 const config = {
   server: {
@@ -209,11 +227,13 @@ const config = {
   },
   
   tokens: {
-    temporalExpiry: parseInt(process.env.TEMPORAL_TOKEN_EXPIRY) || 600, // 10 minutos
-    bearerExpiry: parseInt(process.env.BEARER_TOKEN_EXPIRY) || 86400, // 24 horas
-    renewalThreshold: parseInt(process.env.TOKEN_RENEWAL_THRESHOLD) || 3600, // 1 hora
+    temporalExpiry: positiveInt('TEMPORAL_TOKEN_EXPIRY', 600), // 10 minutos
+    // app_id (separados por comas, o *) obligados a enviar unique_id en /auth/login
+    loginUniqueIdRequiredApps: (process.env.LOGIN_UNIQUE_ID_REQUIRED_APPS || '')
+      .split(',').map(appId => appId.trim()).filter(Boolean),
+    bearerExpiry: positiveInt('BEARER_TOKEN_EXPIRY', 86400), // 24 horas
     // Duración absoluta máxima de una sesión, contada desde su creación
-    sessionMaxLifetime: parseInt(process.env.SESSION_MAX_LIFETIME) || 2592000 // 30 días
+    sessionMaxLifetime: positiveInt('SESSION_MAX_LIFETIME', 2592000) // 30 días
   },
   
   encryption: {
@@ -221,8 +241,8 @@ const config = {
   },
   
   rateLimit: {
-    windowMs: parseInt(process.env.RATE_LIMIT_WINDOW_MS) || 900000, // 15 minutos
-    maxRequests: parseInt(process.env.RATE_LIMIT_MAX_REQUESTS) || 100
+    windowMs: positiveInt('RATE_LIMIT_WINDOW_MS', 900000), // 15 minutos
+    maxRequests: positiveInt('RATE_LIMIT_MAX_REQUESTS', 100)
   },
   
   redirect: {

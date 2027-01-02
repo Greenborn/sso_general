@@ -64,15 +64,6 @@ function getStrategyName(appId) {
 }
 
 /**
- * Verifica si una estrategia está registrada
- * @param {string} appId - ID de la app
- * @returns {boolean}
- */
-function isStrategyRegistered(appId) {
-  return registeredStrategies.has(getStrategyName(appId));
-}
-
-/**
  * Campos del usuario que se guardan en la sesión (los que usa /auth/status).
  * Nunca incluir tokens ni el perfil de Google: la sesión se persiste en claro
  */
@@ -96,7 +87,6 @@ module.exports = {
   passport,
   registerGoogleStrategy,
   getStrategyName,
-  isStrategyRegistered,
   serializeUser,
   deserializeUser
 };

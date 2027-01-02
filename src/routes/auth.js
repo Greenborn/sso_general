@@ -1,7 +1,7 @@
 const crypto = require('crypto');
 const express = require('express');
 const config = require('../config/config');
-const { isAuthenticated, verifyBearerToken, optionalBearerToken } = require('../middleware/auth');
+const { verifyBearerToken, optionalBearerToken } = require('../middleware/auth');
 const { validateOAuthParams, extractRequestInfo } = require('../middleware/validation');
 const { authLimiter, verifyLimiter } = require('../middleware/rateLimiter');
 const AuthService = require('../services/authService');
@@ -10,7 +10,8 @@ const AllowedApp = require('../models/AllowedApp');
 const User = require('../models/User');
 const { renderErrorPage, FAILURE_MESSAGES, DEFAULT_FAILURE } = require('../utils/errorPage');
 const { buildRedirectUrl } = require('../utils/redirectUrl');
-const { passport, registerGoogleStrategy, getStrategyName } = require('../config/passportDynamic');
+const { requiresReauth } = require('../utils/errors');
+const { passport, registerGoogleStrategy } = require('../config/passportDynamic');
 
 const router = express.Router();
 
@@ -30,6 +31,17 @@ const isValidState = (received, expected) => {
   const a = Buffer.from(received);
   const b = Buffer.from(expected);
   return a.length === b.length && crypto.timingSafeEqual(a, b);
+};
+
+/**
+ * La imagen base64 solo se devuelve si se pide con ?full_info=true
+ */
+const filterUserData = (req, user) => {
+  const userData = { ...user };
+  if (req.query.full_info !== 'true') {
+    delete userData.profile_img_base64;
+  }
+  return userData;
 };
 
 /**
@@ -208,14 +220,17 @@ router.get('/google/callback',
 /**
  * POST /auth/login
  * Autentica con token temporal y genera bearer token
- * Body: { token: "temporal_token" }
+ * El token temporal es de un solo uso.
+ * Body: { token: "temporal_token", unique_id: "..." }
+ * unique_id debe coincidir con el del flujo OAuth (obligatorio para las apps
+ * de LOGIN_UNIQUE_ID_REQUIRED_APPS)
  */
 router.post('/login',
   extractRequestInfo,
   authLimiter,
   async (req, res) => {
     try {
-      const { token } = req.body;
+      const { token, unique_id } = req.body;
 
       if (!token) {
         return res.status(400).json({
@@ -229,7 +244,8 @@ router.post('/login',
       const result = await AuthService.loginWithTemporalToken(
         token,
         req.clientIp,
-        req.userAgent
+        req.userAgent,
+        unique_id
       );
 
       res.json({
@@ -238,7 +254,7 @@ router.post('/login',
         data: {
           bearer_token: result.bearerToken,
           expires_at: result.expiresAt,
-          user: result.user
+          user: filterUserData(req, result.user)
         }
       });
     } catch (error) {
@@ -256,6 +272,16 @@ router.post('/login',
         message = 'Tipo de token inválido';
       } else if (error.message === 'USER_NOT_FOUND') {
         message = 'Usuario no encontrado';
+      } else if (error.message === 'TOKEN_ALREADY_USED') {
+        message = 'El token temporal ya fue utilizado';
+      } else if (error.message === 'MISSING_UNIQUE_ID') {
+        statusCode = 400;
+        message = 'unique_id es requerido en el body';
+      } else if (error.message === 'UNIQUE_ID_MISMATCH') {
+        message = 'unique_id no coincide con el inicio de sesión';
+      } else if (error.message === 'LOGIN_UNAVAILABLE') {
+        statusCode = 503;
+        message = 'No se pudo completar el inicio de sesión';
       }
 
       res.status(statusCode).json({
@@ -268,7 +294,7 @@ router.post('/login',
 );
 
 /**
- * GET /auth/verify (o /auth/authorize)
+ * GET /auth/verify
  * Verifica y extiende bearer token si hay sesión de Google activa
  * Headers: Authorization: Bearer {token}
  */
@@ -294,15 +320,6 @@ router.get('/verify',
         uniqueId
       );
 
-      // Si se especifica full_info=true, incluir la imagen base64
-      let userData = { ...result.user };
-      if (!('full_info' in req.query) || req.query.full_info !== 'true') {
-        // Eliminar el campo profile_img_base64 si no se solicita full_info
-        if ('profile_img_base64' in userData) {
-          delete userData.profile_img_base64;
-        }
-      }
-      
       res.json({
         success: true,
         message: 'Token válido',
@@ -310,7 +327,7 @@ router.get('/verify',
           valid: result.valid,
           extended: result.extended,
           expires_at: result.expiresAt,
-          user: userData
+          user: filterUserData(req, result.user)
         }
       });
     } catch (error) {
@@ -337,7 +354,7 @@ router.get('/verify',
         success: false,
         message: message,
         error: errorCode,
-        require_reauth: error.message === 'GOOGLE_SESSION_EXPIRED'
+        require_reauth: requiresReauth(error.message)
       });
     }
   }
@@ -387,7 +404,7 @@ router.post('/renew',
         data: {
           bearer_token: result.bearerToken,
           expires_at: result.expiresAt,
-          user: result.user
+          user: filterUserData(req, result.user)
         }
       });
     } catch (error) {
@@ -415,7 +432,7 @@ router.post('/renew',
         success: false,
         message: message,
         error: errorCode,
-        require_reauth: error.message === 'GOOGLE_SESSION_EXPIRED'
+        require_reauth: requiresReauth(error.message)
       });
     }
   }
@@ -486,7 +503,7 @@ router.post('/extend',
         data: {
           bearer_token: result.bearerToken,
           expires_at: result.expiresAt,
-          user: result.user
+          user: filterUserData(req, result.user)
         }
       });
     } catch (error) {
@@ -514,7 +531,7 @@ router.post('/extend',
         success: false,
         message: message,
         error: errorCode,
-        require_reauth: error.message === 'GOOGLE_SESSION_EXPIRED'
+        require_reauth: requiresReauth(error.message)
       });
     }
   }
@@ -717,8 +734,11 @@ router.get('/success', async (req, res) => {
  * GET /auth/failure (legacy endpoint)
  */
 router.get('/failure', (req, res) => {
-  const error = String(req.query.error || 'UNKNOWN_ERROR');
-  const info = FAILURE_MESSAGES[error] || DEFAULT_FAILURE;
+  // Solo códigos conocidos: el texto recibido nunca se muestra
+  const received = req.query.error;
+  const known = typeof received === 'string' && Object.hasOwn(FAILURE_MESSAGES, received);
+  const error = known ? received : 'UNKNOWN_ERROR';
+  const info = known ? FAILURE_MESSAGES[received] : DEFAULT_FAILURE;
 
   res.status(401).type('html').send(renderErrorPage({
     status: 401,

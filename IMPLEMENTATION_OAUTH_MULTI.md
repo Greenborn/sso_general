@@ -1,5 +1,7 @@
 # 📝 Resumen de Implementación: Sistema de Múltiples Credenciales OAuth
 
+> **Documento histórico (documento del 12 de octubre de 2025; aviso añadido el 2027-01-01).** No refleja el código actual. Consultar [DOCUMENTATION.md](DOCUMENTATION.md).
+
 ## ✅ Cambios Realizados
 
 ### 1. Archivos Nuevos Creados
@@ -177,14 +179,14 @@ curl -L "http://localhost:3455/auth/google?url_redireccion_app=http://localhost:
 ### Verificar credenciales cargadas:
 
 ```bash
-node -e "const config = require('./src/config/config'); console.log(config.getOAuthCredentials('busquedas_pet_app', 'google'));"
+node -e "const config = require('./src/config/config'); const x = config.getOAuthCredentials('busquedas_pet_app', 'google'); console.log({ client_id: Boolean(x && x.client_id), client_secret: Boolean(x && x.client_secret) });"
 ```
 
 Salida esperada:
 ```javascript
 {
-  client_id: '',
-  client_secret: ''
+  client_id: true,
+  client_secret: true
 }
 ```
 

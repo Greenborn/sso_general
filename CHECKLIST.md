@@ -1,5 +1,7 @@
 # ✅ Checklist de Verificación: Sistema de Múltiples Credenciales OAuth
 
+> **Documento histórico (documento del 12 de octubre de 2025; aviso añadido el 2027-01-01).** No refleja el código actual. Consultar [DOCUMENTATION.md](DOCUMENTATION.md).
+
 ## Pre-requisitos
 
 - [ ] Node.js >= 22.0.0 instalado
@@ -81,14 +83,14 @@ mysql -u sso_general -p sso_general -e "SELECT id, app_name, app_id, is_active F
 
 ### Verificar que se cargan correctamente:
 ```bash
-node -e "const config = require('./src/config/config'); console.log('Credenciales cargadas:', config.getOAuthCredentials('tu_app_id', 'google'));"
+node -e "const config = require('./src/config/config'); const x = config.getOAuthCredentials('tu_app_id', 'google'); console.log({ client_id: Boolean(x && x.client_id), client_secret: Boolean(x && x.client_secret) });"
 ```
 
 Debe mostrar:
 ```javascript
 {
-  client_id: 'xxx.apps.googleusercontent.com',
-  client_secret: 'GOCSPX-xxx'
+  client_id: true,
+  client_secret: true
 }
 ```
 
@@ -163,10 +165,10 @@ curl -I "http://localhost:3455/auth/google?url_redireccion_app=http://localhost:
 ### Test 4: Verificar credenciales por app
 ```bash
 # Reemplazar 'tu_app_id' con el app_id real
-node -e "const c = require('./src/config/config'); console.log(c.getOAuthCredentials('tu_app_id', 'google'));"
+node -e "const c = require('./src/config/config'); const x = c.getOAuthCredentials('tu_app_id', 'google'); console.log({ client_id: Boolean(x && x.client_id), client_secret: Boolean(x && x.client_secret) });"
 ```
-- [ ] Retorna objeto con client_id y client_secret
-- [ ] Valores coinciden con los del JSON
+- [ ] Indica `true` para client_id y client_secret
+- [ ] Ambos valores están presentes (no se imprimen)
 
 ### Test 5: Estrategia dinámica
 Iniciar servidor y verificar logs al hacer un request a `/auth/google`:

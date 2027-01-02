@@ -1,10 +1,34 @@
+const { isIP } = require('net');
 const rateLimit = require('express-rate-limit');
 const config = require('../config/config');
 
 const isLoopbackIp = (ip) => ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
 
+const normalizarIp = (ip) => String(ip || '').trim().toLowerCase().replace(/^::ffff:/, '');
+
+// Backends propios que consultan en nombre de sus usuarios (IPs separadas por comas)
+const trustedBackends = new Set(
+  String(process.env.TRUSTED_BACKEND_IPS || '').split(',').map(normalizarIp).filter(Boolean)
+);
+
+// IP del usuario, para el límite y la auditoría. X-Client-IP solo vale si lo envía un backend autorizado:
+// de cualquier otro origen es falsificable
+const limitIp = (req) => {
+  const origin = req.ip || req.socket?.remoteAddress;
+  const forwarded = req.headers?.['x-client-ip'];
+  // Sin zona IPv6 ('%...'): su longitud es libre y no cabe en las columnas ip_address
+  if (forwarded && isIP(forwarded) && !forwarded.includes('%') && trustedBackends.has(normalizarIp(origin))) return forwarded;
+  return origin;
+};
+
 // Con 'trust proxy' = 'loopback', req.ip solo sale de X-Forwarded-For si la conexión es local
-const isLocalhost = (req) => isLoopbackIp(req.ip || req.socket?.remoteAddress);
+const isLocalhost = (req) => isLoopbackIp(limitIp(req));
+
+// ipKeyGenerator (express-rate-limit 8) agrupa las IPv6 por subred
+const keyGenerator = (req) => {
+  const ip = limitIp(req) || 'unknown';
+  return rateLimit.ipKeyGenerator ? rateLimit.ipKeyGenerator(ip) : ip;
+};
 
 let missingForwardedForWarned = false;
 
@@ -52,6 +76,7 @@ const generalLimiter = rateLimit({
   },
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator,
   skip: skipRateLimit
 });
 
@@ -69,6 +94,7 @@ const authLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   skipSuccessfulRequests: true,
+  keyGenerator,
   skip: skipRateLimit
 });
 
@@ -85,6 +111,7 @@ const verifyLimiter = rateLimit({
   },
   standardHeaders: true,
   legacyHeaders: false,
+  keyGenerator,
   skip: skipRateLimit
 });
 
@@ -92,5 +119,6 @@ module.exports = {
   generalLimiter,
   authLimiter,
   verifyLimiter,
-  warnMissingForwardedFor
+  warnMissingForwardedFor,
+  limitIp
 };

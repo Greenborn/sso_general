@@ -1,7 +1,7 @@
 const { isIP } = require('net');
-const validator = require('validator');
 const AllowedApp = require('../models/AllowedApp');
 const { renderErrorPage } = require('../utils/errorPage');
+const { limitIp } = require('./rateLimiter');
 
 /**
  * Responde con una página HTML de error (el usuario llega aquí desde el navegador)
@@ -109,8 +109,10 @@ const validateOAuthParams = async (req, res, next) => {
  */
 const extractRequestInfo = (req, res, next) => {
   // req.ip respeta 'trust proxy': no leer X-Forwarded-For / X-Real-IP a mano (falsificables).
+  // limitIp añade X-Client-IP, solo si lo envía un backend autorizado.
   // Si no es una IP válida (cabecera basura sin proxy que la corrija) se usa la del socket.
-  req.clientIp = (isIP(req.ip || '') ? req.ip : req.socket.remoteAddress) || 'unknown';
+  const ip = limitIp(req);
+  req.clientIp = (isIP(ip || '') ? ip : req.socket.remoteAddress) || 'unknown';
   
   req.userAgent = req.headers['user-agent'] || 'unknown';
   

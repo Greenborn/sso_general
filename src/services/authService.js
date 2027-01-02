@@ -1,14 +1,14 @@
 const User = require('../models/User');
 const Session = require('../models/Session');
 const AuditLog = require('../models/AuditLog');
+const UsedTemporalToken = require('../models/UsedTemporalToken');
 const GoogleService = require('./googleService');
 const { 
   generateTemporalToken, 
   generateBearerToken, 
   verifyToken,
   verifyTokenIgnoringExpiration,
-  hashToken,
-  getTimeUntilExpiration 
+  hashToken
 } = require('../utils/tokenGenerator');
 const config = require('../config/config');
 
@@ -93,7 +93,7 @@ class AuthService {
   /**
    * Autentica con token temporal y genera bearer token
    */
-  static async loginWithTemporalToken(temporalToken, ipAddress, userAgent) {
+  static async loginWithTemporalToken(temporalToken, ipAddress, userAgent, uniqueId) {
     try {
       // Verificar token temporal
       const decoded = verifyToken(temporalToken);
@@ -102,10 +102,16 @@ class AuthService {
         throw new Error('INVALID_TOKEN_TYPE');
       }
 
+      // unique_id: si se envía debe coincidir; las apps de la lista están obligadas a enviarlo
+      this.assertLoginUniqueId(decoded, uniqueId);
+
       const user = await User.findById(decoded.userId);
       if (!user || !user.is_active) {
         throw new Error('USER_NOT_FOUND');
       }
+
+      // Un solo uso: consumir antes de emitir el bearer
+      await this.consumeTemporalToken(temporalToken, decoded);
 
       // Generar bearer token
       const bearerToken = generateBearerToken({
@@ -168,6 +174,47 @@ class AuthService {
       });
       
       throw error;
+    }
+  }
+
+  /**
+   * Lanza UNIQUE_ID_MISMATCH si el unique_id no es el del flujo OAuth, o
+   * MISSING_UNIQUE_ID si falta y la app del token está obligada a enviarlo
+   */
+  static assertLoginUniqueId(decoded, uniqueId) {
+    if (uniqueId === undefined || uniqueId === null) {
+      const required = config.tokens.loginUniqueIdRequiredApps || [];
+      if (required.includes('*') || required.includes(decoded.appId)) {
+        throw new Error('MISSING_UNIQUE_ID');
+      }
+      return;
+    }
+
+    if (!decoded.uniqueId || uniqueId !== decoded.uniqueId) {
+      throw new Error('UNIQUE_ID_MISMATCH');
+    }
+  }
+
+  /**
+   * Marca el token temporal como usado. Falla cerrado: si no se puede registrar,
+   * no hay login
+   */
+  static async consumeTemporalToken(temporalToken, decoded) {
+    // Se identifica por la parte firmada (header.payload): variar la codificación
+    // de la firma no genera un token "nuevo"
+    const signedPart = temporalToken.split('.').slice(0, 2).join('.');
+    let consumed;
+
+    try {
+      consumed = await UsedTemporalToken.consume(hashToken(signedPart), new Date(decoded.exp * 1000));
+    } catch (error) {
+      // Sin el detalle de la consulta: no debe llegar al cliente
+      console.error('Error registrando token temporal usado:', error.code || error.name);
+      throw new Error('LOGIN_UNAVAILABLE');
+    }
+
+    if (!consumed) {
+      throw new Error('TOKEN_ALREADY_USED');
     }
   }
 
@@ -562,17 +609,21 @@ class AuthService {
 
   /**
    * Construye los datos del usuario considerando restricciones de privacidad
-   * Solo devuelve todos los datos si la app lo permite; en otro caso, solo el id
+   * Solo devuelve todos los datos si la app lo permite; en otro caso, solo el id.
+   * Siempre incluye app_id (la app que originó la sesión; no es un dato personal) para que
+   * cada backend pueda rechazar sesiones de otras apps
    */
   static async buildUserData(user, profileImgBase64, appId) {
     if (!(await this.canSeeUserData(appId))) {
       return {
-        id: user.id
+        id: user.id,
+        app_id: appId || null
       };
     }
 
     return {
       id: user.id,
+      app_id: appId || null,
       email: user.email,
       name: user.name,
       photo: user.photo_url,

@@ -2,6 +2,7 @@ const { verifyToken, hashToken } = require('../utils/tokenGenerator');
 const Session = require('../models/Session');
 const User = require('../models/User');
 const AuditLog = require('../models/AuditLog');
+const { requiresReauth } = require('../utils/errors');
 
 /**
  * Busca la sesión activa (no revocada ni vencida) del token que pertenezca al usuario
@@ -26,19 +27,6 @@ const isAuthenticated = (req, res, next) => {
 };
 
 /**
- * Middleware para verificar que el usuario NO esté autenticado
- */
-const isNotAuthenticated = (req, res, next) => {
-  if (!req.isAuthenticated()) {
-    return next();
-  }
-  res.status(400).json({
-    success: false,
-    message: 'Usuario ya autenticado'
-  });
-};
-
-/**
  * Middleware para verificar Bearer token
  */
 const verifyBearerToken = async (req, res, next) => {
@@ -49,7 +37,8 @@ const verifyBearerToken = async (req, res, next) => {
       return res.status(401).json({
         success: false,
         message: 'Token de autorización no proporcionado',
-        error: 'MISSING_TOKEN'
+        error: 'MISSING_TOKEN',
+        require_reauth: requiresReauth('MISSING_TOKEN')
       });
     }
 
@@ -62,7 +51,8 @@ const verifyBearerToken = async (req, res, next) => {
       return res.status(401).json({
         success: false,
         message: 'Tipo de token inválido',
-        error: 'INVALID_TOKEN_TYPE'
+        error: 'INVALID_TOKEN_TYPE',
+        require_reauth: requiresReauth('INVALID_TOKEN_TYPE')
       });
     }
 
@@ -72,7 +62,8 @@ const verifyBearerToken = async (req, res, next) => {
       return res.status(401).json({
         success: false,
         message: 'Usuario no encontrado o inactivo',
-        error: 'USER_NOT_FOUND'
+        error: 'USER_NOT_FOUND',
+        require_reauth: requiresReauth('USER_NOT_FOUND')
       });
     }
 
@@ -88,7 +79,7 @@ const verifyBearerToken = async (req, res, next) => {
         success: false,
         message: 'Sesión no encontrada',
         error: 'SESSION_NOT_FOUND',
-        require_reauth: false
+        require_reauth: requiresReauth('SESSION_NOT_FOUND')
       });
     }
 
@@ -104,14 +95,16 @@ const verifyBearerToken = async (req, res, next) => {
       return res.status(401).json({
         success: false,
         message: 'Token expirado',
-        error: 'TOKEN_EXPIRED'
+        error: 'TOKEN_EXPIRED',
+        require_reauth: requiresReauth('TOKEN_EXPIRED')
       });
     }
 
     return res.status(401).json({
       success: false,
       message: 'Token inválido',
-      error: error.message || 'INVALID_TOKEN'
+      error: error.message || 'INVALID_TOKEN',
+      require_reauth: requiresReauth(error.message)
     });
   }
 };
@@ -153,7 +146,6 @@ const optionalBearerToken = async (req, res, next) => {
 
 module.exports = {
   isAuthenticated,
-  isNotAuthenticated,
   verifyBearerToken,
   optionalBearerToken
 };

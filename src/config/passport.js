@@ -1,1 +1,0 @@
-// Archivo legacy. Usar passportDynamic.js para estrategias OAuth dinámicas.

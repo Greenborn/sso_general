@@ -1,5 +1,7 @@
 # ✅ IMPLEMENTACIÓN COMPLETADA: Sistema de Múltiples Credenciales OAuth
 
+> **Documento histórico (documento del 12 de octubre de 2025; aviso añadido el 2027-01-01).** No refleja el código actual. Consultar [DOCUMENTATION.md](DOCUMENTATION.md).
+
 ## 🎉 Resumen Ejecutivo
 
 Se ha implementado exitosamente un **sistema de múltiples credenciales OAuth** que permite:

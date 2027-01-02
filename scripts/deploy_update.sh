@@ -23,7 +23,11 @@
 #   - Huella del host registrada en ~/.ssh/known_hosts del equipo que despliega.
 #   - Clave pública instalada para un usuario con permisos sobre la ruta y el proceso PM2.
 #   - git, node, npm, pm2, curl, gzip y mariadb-dump (o mysqldump) en el PATH no interactivo.
-#   - Árbol de trabajo limpio en el servidor.
+#
+# En el servidor, los cambios locales SE DESCARTAN: git checkout -f, git reset --hard
+# origin/RAMA (también los commits que no estén en origin) y git clean -fd (borra los
+# archivos sin versionar no ignorados). Antes se guarda un parche de los cambios en
+# archivos versionados en $HOME/sso_backups (600); lo demás no se guarda.
 set -euo pipefail
 
 # Colores
@@ -320,6 +324,27 @@ backup_db() {
   rm -f -- "$TMP_CNF"
 }
 
+# Guarda los cambios en archivos versionados antes de que el despliegue los descarte
+save_patch() {
+  local backup_dir patch_file
+  backup_dir="$HOME/sso_backups"
+  mkdir -p -m 700 -- "$backup_dir"
+  chmod 700 -- "$backup_dir"
+  patch_file="$(mktemp "$backup_dir/cambios-$(date +%Y%m%d-%H%M%S).XXXXXX.patch")"
+  chmod 600 -- "$patch_file"
+  # Opciones explícitas para que la configuración de git no impida aplicar el parche
+  if ! git diff --binary --no-color --no-ext-diff --no-textconv \
+      --src-prefix=a/ --dst-prefix=b/ HEAD -- > "$patch_file"; then
+    rm -f -- "$patch_file"
+    fail "no se pudo guardar el parche de los cambios del servidor; no se descarta nada."
+  fi
+  if [[ -s "$patch_file" ]]; then
+    echo "  Parche de los cambios descartados: $patch_file"
+  else
+    rm -f -- "$patch_file"
+  fi
+}
+
 preflight() {
   local cmd changes
   for cmd in git node npm pm2 curl gzip; do
@@ -331,7 +356,7 @@ preflight() {
   git rev-parse --is-inside-work-tree > /dev/null || fail "$DIR no es un repositorio git."
   changes="$(git status --porcelain)" || fail "git status falló."
   if [[ -n "$changes" ]]; then
-    warn "estos cambios del servidor se sobrescribirán con el despliegue:"
+    warn "estos cambios del servidor SE DESCARTARÁN con el despliegue:"
     printf '%s\n' "$changes" >&2
   fi
   [[ -w . ]] || fail "sin permiso de escritura en $DIR"
@@ -377,6 +402,7 @@ main() {
 
   step "Sobrescribiendo el código con origin/$branch (rama $branch)..."
   git fetch origin "$branch"
+  save_patch
   git checkout -f "$branch"
   git reset --hard "origin/$branch"
   # Sin -x: no borra archivos ignorados (.env, node_modules, oauth_credentials.json)
@@ -479,12 +505,13 @@ if ((DRY_RUN)); then
   BUMP_RESULT="$(bump_version read)" || die "No se pudo leer la versión."
   echo -e "\n${CYAN}--dry-run: no se conecta, no se modifica nada, no hay commit ni push.${NC}"
   echo "  Acciones de un despliegue real:"
-  echo "    1. Conectar y comprobar el servidor (árbol limpio, herramientas, proceso PM2):"
+  echo "    1. Conectar y comprobar el servidor (herramientas, permisos, proceso PM2):"
   printf '         %s\n' "$(printf '%q ' "${ssh_cmd[@]}")"
   echo "    2. Versión ${BUMP_RESULT% *} -> ${BUMP_RESULT#* } en package.json y package-lock.json"
   echo "    3. git commit solo de esos dos archivos y git push origin $BRANCH"
   echo "    4. En $DEPLOY_PATH:"
   echo "         copia de .env en $(dirname -- "$DEPLOY_PATH")/.env.bak.<fecha>"
+  echo "         los cambios locales del servidor SE DESCARTAN; antes, parche de los versionados en ~/sso_backups (600)"
   echo "         git fetch, git checkout -f $BRANCH, git reset --hard origin/$BRANCH, git clean -fd"
   echo "         npm ci --omit=dev --ignore-scripts"
   echo "         node scripts/check-secrets.js (si existe)"

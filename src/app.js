@@ -6,6 +6,7 @@ const morgan = require('morgan');
 const MySQLStore = require('express-mysql-session')(session);
 const { passport } = require('./config/passportDynamic');
 const config = require('./config/config');
+const { version } = require('../package.json');
 
 // Importar base de datos (inicializa conexión)
 require('./config/database');
@@ -99,12 +100,6 @@ if (config.server.nodeEnv !== 'development' || process.env.ENABLE_RATE_LIMIT ===
   app.use(generalLimiter);
 }
 
-// Middleware temporal para depuración de sesión
-app.use((req, res, next) => {
-  //console.log('Contenido de la sesión:', req.session);
-  next();
-});
-
 // Rutas
 app.use('/auth', authRoutes);
 
@@ -113,33 +108,32 @@ app.get('/', (req, res) => {
   res.json({
     success: true,
     message: 'Servicio de autenticación SSO con Google OAuth',
-    version: '2.0.0',
+    version,
     endpoints: {
       authentication: {
         'GET /auth/google?url_redireccion_app={url}&unique_id={id}': 'Iniciar autenticación con Google',
         'GET /auth/google/callback': 'Callback de Google OAuth (uso interno)',
-        'POST /auth/login': 'Login con token temporal (Body: { token })',
-        'GET /auth/verify': 'Verificar y extender bearer token (Header: Authorization: Bearer {token})',
+        'GET /auth/success': 'Paso intermedio obligatorio del flujo: redirige a la app con el token temporal (uso interno, usa la sesión)',
+        'GET /auth/failure?error={code}': 'Página informativa de fallo',
+        'POST /auth/login': 'Login con token temporal (Body: { token, unique_id }; unique_id es obligatorio solo para algunas apps)',
+        'GET /auth/verify?unique_id={id}': 'Verificar y extender bearer token (Header: Authorization: Bearer {token}; opcional: full_info=true)',
         'POST /auth/renew': 'Renovar bearer token expirado (Header: Authorization: Bearer {token}, Body: { unique_id })',
-        'POST /auth/logout': 'Cerrar sesión (Header: Authorization: Bearer {token})',
+        'POST /auth/extend': 'Extender la expiración de la sesión (Header: Authorization: Bearer {token}, Body: { unique_id, expires_at? })',
+        'POST /auth/logout?unique_id={id}': 'Cerrar sesión (Header: Authorization: Bearer {token})',
         'GET /auth/sessions': 'Listar sesiones activas (Header: Authorization: Bearer {token})',
         'GET /auth/status': 'Verificar estado de autenticación (opcional bearer token)'
-      },
-      legacy: {
-        'GET /auth/success': 'Página informativa de éxito',
-        'GET /auth/failure': 'Página informativa de fallo'
       }
     },
     documentation: {
       flow: [
         '1. App cliente llama: GET /auth/google?url_redireccion_app={url}&unique_id={id}',
         '2. Usuario se autentica con Google',
-        '3. Sistema redirige a: {url_redireccion_app}?token={temporal_token}&unique_id={id}',
-        '4. App cliente llama: POST /auth/login con { token: temporal_token }',
+        '3. Sistema pasa por /auth/success y redirige a: {url_redireccion_app}?token={temporal_token}&unique_id={id}',
+        '4. App cliente llama: POST /auth/login con { token: temporal_token, unique_id: id }',
         '5. Sistema retorna: { bearer_token, expires_at, user }',
         '6. App usa bearer_token en header: Authorization: Bearer {token}',
-        '7. Para verificar/extender token: GET /auth/verify',
-        '8. Para cerrar sesión: POST /auth/logout'
+        '7. Para verificar/extender token: GET /auth/verify?unique_id={id}',
+        '8. Para cerrar sesión: POST /auth/logout?unique_id={id}'
       ]
     }
   });

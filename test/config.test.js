@@ -95,3 +95,40 @@ test('avisa si el entorno difiere de .env y si los permisos son amplios', () => 
   assert.match(output, /\.env es accesible/);
   assert.ok(!output.includes(fileValue) && !output.includes(secrets.JWT_SECRET));
 });
+
+const NUMERIC_VARS = {
+  TEMPORAL_TOKEN_EXPIRY: ['tokens', 'temporalExpiry', 600],
+  BEARER_TOKEN_EXPIRY: ['tokens', 'bearerExpiry', 86400],
+  SESSION_MAX_LIFETIME: ['tokens', 'sessionMaxLifetime', 2592000],
+  RATE_LIMIT_WINDOW_MS: ['rateLimit', 'windowMs', 900000],
+  RATE_LIMIT_MAX_REQUESTS: ['rateLimit', 'maxRequests', 100]
+};
+
+test('las variables numéricas inválidas impiden arrancar sin mostrar el valor', () => {
+  for (const name of Object.keys(NUMERIC_VARS)) {
+    for (const value of ['24h', '0', '-1', '1.5', '1e3', '9'.repeat(20)]) {
+      const result = load({ ...baseEnv(), ...validEnv(), NODE_ENV: 'development', [name]: value });
+      assert.strictEqual(result.status, 1, `${name}=${value}`);
+      assert.strictEqual(result.stderr.trim().split('\n').pop(), `❌ ${name} no válido: debe ser un entero positivo`);
+    }
+  }
+});
+
+test('las variables numéricas usan el valor indicado o el valor por defecto', () => {
+  const read = extra => {
+    const script = `const c = require(${JSON.stringify(CONFIG)});
+      process.stdout.write('\\n' + JSON.stringify({ tokens: c.tokens, rateLimit: c.rateLimit }));`;
+    const env = { ...baseEnv(), ...validEnv(), NODE_ENV: 'development', ...extra };
+    const result = spawnSync(process.execPath, ['-e', script], { cwd: tmp, env, encoding: 'utf8' });
+    assert.strictEqual(result.status, 0, result.stderr);
+    return JSON.parse(result.stdout.split('\n').pop());
+  };
+  const names = Object.keys(NUMERIC_VARS);
+
+  for (const extra of [{}, Object.fromEntries(names.map(name => [name, '']))]) {
+    const loaded = read(extra);
+    Object.values(NUMERIC_VARS).forEach(([group, key, value]) => assert.strictEqual(loaded[group][key], value));
+  }
+  const loaded = read(Object.fromEntries(names.map(name => [name, '7'])));
+  Object.values(NUMERIC_VARS).forEach(([group, key]) => assert.strictEqual(loaded[group][key], 7));
+});

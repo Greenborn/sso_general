@@ -1,5 +1,7 @@
 # 📋 Resumen de Implementación - Sistema de Gestión de Sesiones SSO
 
+> **Documento histórico (documento del 8 de octubre de 2025; aviso añadido el 2027-01-01).** No refleja el código actual. Consultar [DOCUMENTATION.md](DOCUMENTATION.md).
+
 ## ✅ Implementación Completada
 
 Se ha implementado un sistema completo de **Single Sign-On (SSO)** con las siguientes características:
