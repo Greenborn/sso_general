@@ -1,6 +1,6 @@
 {
   "name": "sso-google-service",
-  "version": "1.7.6",
+  "version": "1.7.7",
   "description": "Servicio de autenticación OAuth con Google usando Express",
   "main": "src/app.js",
   "engines": {
